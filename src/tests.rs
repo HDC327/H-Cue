@@ -46,3 +46,10 @@ use super::*;
  assert!(repo_endpoint("https://example.com/prompts").is_err());
  assert!(repo_endpoint("example/prompts\nother/repo").is_err());
 }
+#[test] fn purpose_tabs_support_new_and_legacy_headers(){
+ assert_eq!(STAGES,["需求","优化","验收"]);
+ for headers in [["需求","优化","验收"],["开始前","进行时","完成后"]]{
+  let src=headers.iter().enumerate().map(|(i,h)|format!("## {h}\n### [p{i}] A\n<!-- prompt -->\n正文\n<!-- /prompt -->\n")).collect::<Vec<_>>().join("\n");
+  let parsed=parse(&src).unwrap();assert_eq!(parsed.iter().map(|p|p.stage).collect::<Vec<_>>(),vec![0,1,2]);
+ }
+}

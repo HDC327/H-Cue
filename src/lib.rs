@@ -2,7 +2,8 @@ use std::{collections::{HashSet},fs,path::{Path,PathBuf},process::{Command,Stdio
 use std::os::windows::process::CommandExt;
 
 
-pub const STAGES:[&str;3]=["开始前","进行时","完成后"];
+pub const STAGES:[&str;3]=["需求","优化","验收"];
+const LEGACY_STAGES:[&str;3]=["开始前","进行时","完成后"];
 pub type R<T>=Result<T,String>;
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Prompt{pub id:String,pub title:String,pub body:String,pub stage:usize}
@@ -18,7 +19,7 @@ pub fn parse(s:&str)->R<Vec<Prompt>>{
     if p.body.trim().is_empty(){return Err("提示词正文不能为空".into())}result.push(p);
    }else{body.push(line.to_owned());}continue;
   }
-  if let Some(g)=line.strip_prefix("## "){if let Some(i)=STAGES.iter().position(|&x|x==g){if current.is_some(){return Err("缺少正文".into())}stage=Some(i);continue;}}
+  if let Some(g)=line.strip_prefix("## "){if let Some(i)=STAGES.iter().position(|&x|x==g).or_else(||LEGACY_STAGES.iter().position(|&x|x==g)){if current.is_some(){return Err("缺少正文".into())}stage=Some(i);continue;}}
   if let Some(head)=line.strip_prefix("### ["){
    let (id,title)=head.split_once("] ").ok_or("标题格式不正确")?;
    if current.is_some()||id.is_empty()||id.len()>64||!id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_')||!seen.insert(id.to_ascii_lowercase())||title.trim().is_empty(){return Err("标题或ID格式错误".into())}
