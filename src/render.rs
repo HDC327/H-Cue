@@ -1,15 +1,18 @@
 use std::{collections::HashMap,ptr::null_mut,slice};
 use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,UI::WindowsAndMessaging::*};
-use promptbox_rust::{Prompt,STAGES};
+use promptbox_rust::{Prompt,STAGES,prewarm::Light};
 #[cfg(feature="diagnostics")] use std::{fs::File,path::Path};
 pub const W:i32=436;pub const CAP_W:i32=116;pub const CAP_H:i32=30;pub const HEADER:i32=56;pub const ROW:i32=88;pub const FOOTER:i32=54;pub const MAX_ROWS:usize=6;
 const SYNC_X:i32=W-72;const SYNC_W:i32=56;const SYNC_Y:i32=10;const SYNC_H:i32=32;const TAB_X:i32=16;const TAB_STRIDE:i32=135;const TAB_Y:i32=8;const TAB_H:i32=35;const CARD_X:i32=12;const PANEL:u32=0x252830;const BORDER:u32=0x3f4550;const TEXT:u32=0xf5f6f9;const MUTED:u32=0x9fa9b8;const CYAN:u32=0x65cce6;const HOVER:u32=0x353a44;const LINE:u32=0x333842;
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]pub enum Hit{None,Tab(usize),Card(usize),Sync}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]pub enum Hit{None,Tab(usize),Card(usize),Sync,Prewarm}
+const WARM_X:i32=224;const WARM_W:i32=132;
+fn lamp(light:Light)->u32{match light{Light::Off=>0xadb6c5,Light::Connected=>0x68dfa0,Light::Error=>0xff7c82}}
 pub fn displayed(items:&[Prompt],stage:usize,scroll:usize)->Vec<usize>{items.iter().enumerate().filter(|(_,p)|p.stage==stage).map(|(i,_)|i).skip(scroll).take(MAX_ROWS).collect()}
 pub fn panel_height(n:usize)->i32{HEADER+(n.max(1) as i32)*ROW+FOOTER}
 pub fn hit(x:i32,y:i32,display:&[usize])->Hit{
  let h=panel_height(display.len());let footer=h-FOOTER;
  if x>=SYNC_X&&x<SYNC_X+SYNC_W&&y>=SYNC_Y&&y<SYNC_Y+SYNC_H{return Hit::Sync}
+ if x>=WARM_X&&x<WARM_X+WARM_W&&y>=SYNC_Y&&y<SYNC_Y+SYNC_H{return Hit::Prewarm}
  if y>=footer+TAB_Y&&y<footer+TAB_Y+TAB_H&&x>=TAB_X&&x<W-TAB_X{return Hit::Tab(((x-TAB_X)/TAB_STRIDE).min(2) as usize)}
  if y>=HEADER&&y<footer&&x>=CARD_X&&x<W-CARD_X{let row=((y-HEADER)/ROW) as usize;if row<display.len(){return Hit::Card(display[row]);}}
  Hit::None
@@ -101,17 +104,20 @@ impl Surface{
  }
 }
 impl Drop for Surface{fn drop(&mut self){unsafe{SelectObject(self.dc,self.old);for (_,font) in self.fonts.drain(){DeleteObject(font as HGDIOBJ);}DeleteObject(self.bmp as HGDIOBJ);DeleteDC(self.dc);}}}
-pub unsafe fn capsule(hover:bool)->Result<Surface,String>{
+pub unsafe fn capsule(hover:bool,light:Light)->Result<Surface,String>{
  let mut s=Surface::new(CAP_W,CAP_H)?;s.round(0,0,CAP_W,CAP_H,15.0,if hover{0x5b7595}else{0x465d7b});
  let label="AI 提示词";let text_w=s.measure(label,13,true).clamp(1,CAP_W-28);
  let group_w=7+5+text_w;let x=(CAP_W-group_w)/2;
- s.round(x,11,7,7,3.5,CYAN);s.text(label,x+12,4,text_w+2,22,13,true,TEXT,false);Ok(s)
+ s.round(x,11,7,7,3.5,lamp(light));s.text(label,x+12,4,text_w+2,22,13,true,TEXT,false);Ok(s)
 }
-pub unsafe fn panel(items:&[Prompt],stage:usize,scroll:usize,hover:Hit,busy:bool,status:&str)->Result<Surface,String>{
+pub unsafe fn panel(items:&[Prompt],stage:usize,scroll:usize,hover:Hit,busy:bool,status:&str,enabled:bool,light:Light)->Result<Surface,String>{
  let display=displayed(items,stage,scroll);let h=panel_height(display.len());let footer=h-FOOTER;let mut s=Surface::new(W,h)?;
  s.round(0,0,W,h,10.0,BORDER);s.round(1,1,W-2,h-2,9.0,PANEL);
  s.text("AI 提示词",20,13,90,28,17,true,TEXT,false);
- if !status.is_empty(){s.text(status,114,13,230,28,12,false,MUTED,false);}
+ if !status.is_empty(){s.text(status,114,13,106,28,12,false,MUTED,false);}
+ s.round(WARM_X,SYNC_Y,WARM_W,SYNC_H,7.0,if hover==Hit::Prewarm{HOVER}else{0x30343e});
+ s.round(WARM_X+10,SYNC_Y+12,8,8,4.0,lamp(light));
+ s.text(if enabled{"关闭自动预热"}else{"开启自动预热"},WARM_X+25,SYNC_Y,WARM_W-30,SYNC_H,13,true,TEXT,true);
  s.round(SYNC_X,SYNC_Y,SYNC_W,SYNC_H,7.0,if hover==Hit::Sync&&!busy{HOVER}else{0x30343e});
  s.text("同步",SYNC_X+4,SYNC_Y,SYNC_W-8,SYNC_H,13,true,if busy{MUTED}else{TEXT},true); s.round(20,HEADER-3,W-40,1,0.0,LINE);
  for (row,&ix) in display.iter().enumerate(){
@@ -137,7 +143,7 @@ mod layout_tests{
  use super::*;
  #[test]fn capsule_group_is_visually_centered(){
   for hover in [false,true]{
-   let mut surface=unsafe{capsule(hover).unwrap()};let mut min=CAP_W;let mut max=-1;
+   let mut surface=unsafe{capsule(hover,Light::Off).unwrap()};let mut min=CAP_W;let mut max=-1;
    for (i,pixel) in surface.pixels().iter().enumerate(){
     if (pixel>>8)&255>=170{let x=i as i32%CAP_W;min=min.min(x);max=max.max(x);}
    }
@@ -155,7 +161,7 @@ mod layout_tests{
   let lines=test_lines(&("中".repeat(26)+"（示例说明）"));assert!(!lines[0].ends_with('（'),"{:?}",lines);
  }
  #[test]fn compact_sync_hitbox(){
-  assert_eq!(hit(W-90,24,&[0]),Hit::None);
+  assert_eq!(hit(W-78,24,&[0]),Hit::None);
   assert_eq!(hit(W-42,24,&[0]),Hit::Sync);
  } #[test]fn multiple_punctuation_stays_with_previous_text(){
   let lines=test_lines(&("中".repeat(27)+"？！）下一行"));assert!(!lines[1].chars().next().is_some_and(no_start),"{:?}",lines);
@@ -163,3 +169,16 @@ mod layout_tests{
  #[test]fn ellipsis_reserves_measured_width(){
   let lines=test_lines(&"中".repeat(100));assert_eq!(lines[1].chars().count(),27);assert!(lines[1].ends_with('…'));
  }}
+#[cfg(test)]
+#[test]fn prewarm_button_has_own_hitbox(){
+ assert_eq!(format!("{:?}",hit(279,24,&[0])),"Prewarm");
+ assert_eq!(hit(W-42,24,&[0]),Hit::Sync);
+ assert_eq!(hit(215,24,&[0]),Hit::None);
+}
+
+#[cfg(test)]
+#[test]fn capsule_reuses_one_dot_for_all_three_states(){
+ for (light,color) in [(Light::Off,0xadb6c5),(Light::Connected,0x68dfa0),(Light::Error,0xff7c82)]{
+  let mut s=unsafe{capsule(false,light).unwrap()};assert_eq!((s.w,s.h),(CAP_W,CAP_H));assert!(s.pixels().contains(&(0xff000000|color)));
+ }
+}

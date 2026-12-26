@@ -1,0 +1,160 @@
+//! Codex quota prewarm: official CLI only, no credential or session-log IO.
+use crate::{atomic,R};
+use serde_json::Value;
+use std::{fs,io::{BufRead,BufReader,Write},path::{Path,PathBuf},process::{Child,Command,Stdio},sync::{mpsc,atomic::{AtomicBool,Ordering}},thread,time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+use std::os::windows::process::CommandExt;
+
+const WINDOW:u64=5*3600;
+const NO_WINDOW:u64=5;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Light { Off, Connected, Error }
+#[derive(Clone,Copy,Debug)] struct Window { used:f64, reset:u64 }
+#[derive(Clone,Copy,Debug)] struct Quota { five:Window, week:Window }
+#[derive(Debug,PartialEq,Eq)] enum Action { Wait(u64), Ping }
+
+fn parse_quota(raw:&str)->R<Quota>{
+    let data:Value=serde_json::from_str(raw).map_err(|_|"额度 JSON 无效")?;
+    let r=&data["rateLimits"];
+    if r["limitId"].as_str()!=Some("codex") || r["planType"].as_str().is_none(){return Err("不是已登录的 Codex 额度".into())}
+    let mut five=None; let mut week=None;
+    for field in ["primary","secondary"]{
+        let w=&r[field];
+        let Some(used)=w["usedPercent"].as_f64().filter(|v|(0.0..=100.0).contains(v)) else {continue};
+        let Some(reset)=w["resetsAt"].as_u64().filter(|n|*n>0) else {continue};
+        let window=Window{used,reset};
+        match w["windowDurationMins"].as_u64(){Some(300)=>five=Some(window),Some(10080)=>week=Some(window),_=>{}}
+    }
+    Ok(Quota{five:five.ok_or("未找到 5 小时额度")?,week:week.ok_or("未找到周额度")?})
+}
+fn decision(q:Quota,now:u64,last:u64)->R<Action>{
+    if q.week.used>=100. {
+        if q.week.reset<=now{return Err("周额度数据过期".into())}
+        return Ok(Action::Wait(q.week.reset.saturating_add(NO_WINDOW)))
+    }
+    if q.five.used>0. {
+        if q.five.reset<=now{return Err("5 小时额度数据过期".into())}
+        return Ok(Action::Wait(q.five.reset.saturating_add(NO_WINDOW)))
+    }
+    if last!=0 && last.saturating_add(WINDOW)>now{return Ok(Action::Wait(last.saturating_add(WINDOW)))}
+    Ok(Action::Ping)
+}
+pub fn retry_delay(failures:u8)->Option<u64>{match failures{1=>Some(60),2=>Some(300),3=>Some(900),_=>None}}
+pub fn now()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()}
+pub fn enabled(root:&Path)->bool{fs::read_to_string(root.join("prewarm-enabled.txt")).is_ok_and(|s|s.trim()=="1")}
+pub fn save_enabled(root:&Path,on:bool)->R<()>{atomic(&root.join("prewarm-enabled.txt"),if on{"1"}else{"0"})}
+fn last_attempt(root:&Path)->R<u64>{
+    match fs::read_to_string(root.join("prewarm-last.txt")){
+        Ok(s)=>s.trim().parse().map_err(|_|"预热记录无效，停止自动请求".into()),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(0),
+        Err(_)=>Err("无法读取预热记录".into())
+    }
+}
+fn executable()->R<PathBuf>{
+    // npm official Windows distribution and standalone CLI. Never run a shell shim.
+    for base in std::env::var_os("APPDATA").into_iter().map(PathBuf::from){
+        let p=base.join("npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe");
+        if p.is_file(){return Ok(p)}
+        let p=base.join("npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe");
+        if p.is_file(){return Ok(p)}
+    }
+    if let Some(paths)=std::env::var_os("PATH"){for p in std::env::split_paths(&paths){let exe=p.join("codex.exe");if exe.is_file(){return Ok(exe)}}}
+    Err("未找到官方 Codex CLI".into())
+}
+struct OwnedChild(Child);
+impl Drop for OwnedChild{fn drop(&mut self){if self.0.try_wait().ok().flatten().is_none(){let _=self.0.kill();let _=self.0.wait();}}}
+fn spawn(exe:&Path,root:&Path,args:&[&str])->R<OwnedChild>{
+    let child=Command::new(exe).args(args).current_dir(root).creation_flags(0x08000000)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"官方 Codex 进程无法启动")?;
+    Ok(OwnedChild(child))
+}
+fn lines(child:&mut OwnedChild)->R<mpsc::Receiver<String>>{
+    let out=child.0.stdout.take().ok_or("Codex 无输出")?;
+    let(tx,rx)=mpsc::channel();
+    thread::spawn(move||{for l in BufReader::new(out).lines().map_while(Result::ok){if tx.send(l).is_err(){break}}});
+    Ok(rx)
+}
+fn reply(tx:&mpsc::Receiver<String>,id:u64,stop:&AtomicBool)->R<Value>{
+    let start=Instant::now();
+    while start.elapsed()<Duration::from_secs(30)&&!stop.load(Ordering::Acquire){
+        match tx.recv_timeout(Duration::from_millis(200)){
+            Ok(line)=>{
+                if let Ok(v)=serde_json::from_str::<Value>(&line){if v["id"].as_u64()==Some(id){
+                    if !v["error"].is_null(){return Err(format!("额度接口错误 {}",v["error"]["code"].as_i64().unwrap_or(0)))}
+                    return v.get("result").cloned().ok_or("无额度结果".into())
+                }}
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected)=>return Err("Codex 连接中断".into()),
+            Err(mpsc::RecvTimeoutError::Timeout)=>{}
+        }
+    }
+    Err("Codex 查询已取消或超时".into())
+}
+fn query(exe:&Path,root:&Path,stop:&AtomicBool)->R<Quota>{
+    let mut child=spawn(exe,root,&["app-server","--listen","stdio://"])?;
+    let rx=lines(&mut child)?;
+    let mut input=child.0.stdin.take().ok_or("Codex 无输入")?;
+    writeln!(input,"{}",r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"promptbox_prewarm","title":"PromptBox","version":"1.0.2"}}}"#).map_err(|_|"初始化失败")?;
+    input.flush().map_err(|_|"初始化失败")?;reply(&rx,1,stop)?;
+    writeln!(input,"{}\n{}",r#"{"method":"initialized"}"#,r#"{"id":2,"method":"account/rateLimits/read","params":{}}"#).map_err(|_|"额度查询失败")?;
+    input.flush().map_err(|_|"额度查询失败")?;
+    let value=reply(&rx,2,stop)?;drop(input);
+    parse_quota(&value.to_string())
+}
+#[derive(Debug)]pub struct Completion{pub id:String,pub output_tokens:u64}
+fn completion(bytes:&[u8])->Option<Completion>{
+    let mut id=None;let mut output=None;
+    for l in String::from_utf8_lossy(bytes).lines(){if let Ok(v)=serde_json::from_str::<Value>(l){
+        match v["type"].as_str(){
+            Some("thread.started")=>id=v["thread_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=128&&s.chars().all(|c|c.is_ascii_alphanumeric()||c=='-')).map(str::to_owned),
+            Some("turn.completed")=>output=v["usage"]["output_tokens"].as_u64().filter(|n|*n>0),
+            Some("turn.failed")|Some("error")=>return None,
+            Some("item.started")|Some("item.completed") if matches!(v["item"]["type"].as_str(),Some("command_execution"|"mcp_tool_call"|"web_search"|"file_change"))=>return None,
+            _=>{}
+        }
+    }}
+    Some(Completion{id:id?,output_tokens:output?})
+}
+#[cfg(test)]fn turn_completed(bytes:&[u8])->bool{completion(bytes).is_some()}
+fn ping(exe:&Path,root:&Path,stop:&AtomicBool)->R<Completion>{
+    let mut child=spawn(exe,root,&["exec","--ephemeral","--json","--skip-git-repo-check","--sandbox","read-only","-c","model_reasoning_effort=\"low\"","Reply OK only. Do not use tools, read files, access network tools, or take any actions."])?;
+    drop(child.0.stdin.take());
+    let rx=lines(&mut child)?;let start=Instant::now();let mut bytes=Vec::new();
+    while start.elapsed()<Duration::from_secs(120)&&!stop.load(Ordering::Acquire){
+        match rx.recv_timeout(Duration::from_millis(200)){
+            Ok(l)=>{if bytes.len()+l.len()>1024*1024{return Err("预热输出超限".into())}bytes.extend_from_slice(l.as_bytes());bytes.push(b'\n');},
+            Err(mpsc::RecvTimeoutError::Timeout)=>{},
+            Err(mpsc::RecvTimeoutError::Disconnected)=>{
+                while start.elapsed()<Duration::from_secs(120)&&!stop.load(Ordering::Acquire){
+                    if let Some(s)=child.0.try_wait().map_err(|_|"预热进程状态异常")?{
+                        return if s.success(){completion(&bytes).ok_or("预热未获得有效完成回执".into())}else{Err("预热执行失败".into())}
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                break
+            }
+        }
+    }
+    Err("预热已取消或超时".into())
+}
+#[derive(Debug)]pub struct Outcome{pub due:u64,pub sent:bool,pub used:f64,pub week:f64,pub reset:u64,pub receipt:Option<Completion>}
+pub fn probe(root:&Path)->R<Outcome>{
+    let exe=executable()?;let stop=AtomicBool::new(false);let q=query(&exe,root,&stop)?;
+    Ok(Outcome{due:0,sent:false,used:q.five.used,week:q.week.used,reset:q.five.reset,receipt:None})
+}
+pub fn run(root:&Path,stop:&AtomicBool)->R<Outcome>{
+    let exe=executable()?;
+    let work=root.join("prewarm-work");fs::create_dir_all(&work).map_err(|_|"无法建立独立预热目录")?;
+    let q=query(&exe,&work,stop)?;let at=now();let last=last_attempt(root)?;
+    if stop.load(Ordering::Acquire){return Err("已关闭预热".into())}
+    let (due,receipt)=match decision(q,at,last)?{
+        Action::Wait(t)=>(t,None),
+        Action::Ping=>{
+            // Persist the attempt before sending. An ambiguous completion never causes a duplicate.
+            atomic(&root.join("prewarm-last.txt"),&at.to_string())?;
+            if stop.load(Ordering::Acquire){return Err("已关闭预热".into())}
+            let receipt=ping(&exe,&work,stop)?;
+            (at.saturating_add(WINDOW).saturating_add(NO_WINDOW),Some(receipt))
+        }
+    };
+    Ok(Outcome{due,sent:receipt.is_some(),used:q.five.used,week:q.week.used,reset:q.five.reset,receipt})
+}
+#[cfg(test)]mod tests{include!("prewarm_tests.rs");}

@@ -11,3 +11,6 @@
 /.env.*
 /.vscode/
 /.idea/
+/prewarm-enabled.txt
+/prewarm-last.txt
+/prewarm-work/
