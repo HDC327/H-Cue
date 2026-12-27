@@ -14,5 +14,10 @@
 /prewarm-enabled.txt
 /prewarm-last.txt
 /prewarm-work/
-
 /prewarm-observed.txt
+/agy-enabled.txt
+/agy-*-last.txt
+/agy-*-observed.txt
+/quota-snapshot.json
+/PROJECT_STATE.md
+/gemini/

@@ -1,5 +1,5 @@
 //! Official Antigravity CLI; independent subscription pools, no extra-credit spending.
-use crate::{atomic,prewarm,R};
+use crate::{atomic, prewarm, quota::{self, ProviderQuota}, R};
 use serde_json::Value;
 use std::{fs,io::{BufRead,BufReader},path::{Path,PathBuf},process::{Child,Command,Stdio},sync::{mpsc,atomic::{AtomicBool,Ordering}},thread,time::{Duration,Instant}};
 use std::os::windows::process::CommandExt;
@@ -98,9 +98,30 @@ fn ping(exe:&Path,work:&Path,i:usize,stop:&AtomicBool)->R<(String,u64)>{
 fn read_last(path:&Path)->R<u64>{match fs::read_to_string(path){Ok(s)=>s.trim().parse().map_err(|_|"AGY 去重记录无效".into()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(0),Err(_)=>Err("AGY 去重记录不可读".into())}}
 pub fn enabled(root:&Path)->u8{fs::read_to_string(root.join("agy-enabled.txt")).ok().and_then(|s|s.trim().parse::<u8>().ok()).filter(|n|*n<=3).unwrap_or(0)}
 pub fn save_enabled(root:&Path,mask:u8)->R<()>{atomic(&root.join("agy-enabled.txt"),&(mask&3).to_string())}
-#[derive(Debug)]pub struct Outcome{pub due:u64,pub left:f64,pub week:f64,pub reset:Option<u64>,pub receipt:Option<(String,u64)>}
+#[derive(Debug)]pub struct Outcome{pub due:u64,pub left:f64,pub week:f64,pub reset:Option<u64>,pub week_reset:Option<u64>,pub receipt:Option<(String,u64)>}
+impl Outcome {
+ pub fn to_provider_quota(&self) -> ProviderQuota {
+  ProviderQuota {
+   five_pct: quota::agy_remaining_pct(self.left),
+   five_reset: self.reset,
+   week_pct: quota::agy_remaining_pct(self.week),
+   week_reset: self.week_reset,
+  }
+ }
+}
 pub type Results=Vec<(usize,R<Outcome>)>;
 fn query(exe:&Path,work:&Path,stop:&AtomicBool)->R<[Option<Pool>;2]>{parse(&cli(exe,work,&["usage","--json"],45,stop,false)?)}
+pub fn query_snapshot(root:&Path,stop:&AtomicBool)->R<[Option<ProviderQuota>;2]>{
+ let exe=executable()?;
+ let work=root.join("prewarm-agy-work");let _=fs::create_dir_all(&work);
+ let pools=query(&exe,&work,stop)?;
+ Ok(pools.map(|op|op.map(|p|ProviderQuota{
+  five_pct:quota::agy_remaining_pct(p.five.left),
+  five_reset:p.five.reset,
+  week_pct:quota::agy_remaining_pct(p.week.left),
+  week_reset:p.week.reset,
+ })))
+}
 pub fn probe(root:&Path)->R<String>{
  let exe=executable()?;let q=query(&exe,root,&AtomicBool::new(false))?; if q.iter().any(|p|p.is_none()){return Err("AGY 未返回完整双额度池".into())}
  Ok(q.iter().enumerate().map(|(i,p)|match p{Some(p)=>format!("{} 5h={:.3}% week={:.3}% reset={:?}",NAMES[i],p.five.left*100.,p.week.left*100.,p.five.reset),None=>format!("{} unavailable",NAMES[i])}).collect::<Vec<_>>().join("; "))
@@ -117,7 +138,7 @@ fn run_one(root:&Path,work:&Path,exe:&Path,i:usize,q:Pool,stop:&AtomicBool)->R<O
   atomic(&last,&at.to_string())?; // persist before sending; uncertain response cannot resend
   Some(ping(exe,work,i,stop)?)
  }else{None};
- Ok(Outcome{due:if receipt.is_some(){at+PATROL}else{due.min(at+PATROL)},left:q.five.left,week:q.week.left,reset:q.five.reset,receipt})
+ Ok(Outcome{due:if receipt.is_some(){at+PATROL}else{due.min(at+PATROL)},left:q.five.left,week:q.week.left,reset:q.five.reset,week_reset:q.week.reset,receipt})
 }
 pub fn run(root:&Path,mask:u8,stop:&AtomicBool)->Results{
  let work=root.join("prewarm-agy-work");

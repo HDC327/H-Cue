@@ -1,5 +1,5 @@
 //! Codex quota prewarm: official CLI only, no credential or session-log IO.
-use crate::{atomic,R};
+use crate::{atomic, quota::{self, ProviderQuota}, R};
 use serde_json::Value;
 use std::{fs,io::{BufRead,BufReader,Write},path::{Path,PathBuf},process::{Child,Command,Stdio},sync::{mpsc,atomic::{AtomicBool,Ordering}},thread,time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use std::os::windows::process::CommandExt;
@@ -156,10 +156,31 @@ fn ping(exe:&Path,root:&Path,stop:&AtomicBool)->R<Completion>{
     }
     Err("预热已取消或超时".into())
 }
-#[derive(Debug)]pub struct Outcome{pub due:u64,pub sent:bool,pub used:f64,pub week:f64,pub reset:u64,pub receipt:Option<Completion>,pub early_reset:bool}
+#[derive(Debug)]pub struct Outcome{pub due:u64,pub sent:bool,pub used:f64,pub week:f64,pub reset:u64,pub week_reset:u64,pub receipt:Option<Completion>,pub early_reset:bool}
+impl Outcome {
+    pub fn to_provider_quota(&self) -> ProviderQuota {
+        ProviderQuota {
+            five_pct: quota::codex_remaining_pct(self.used),
+            five_reset: Some(self.reset),
+            week_pct: quota::codex_remaining_pct(self.week),
+            week_reset: Some(self.week_reset),
+        }
+    }
+}
+pub fn query_snapshot(root:&Path,stop:&AtomicBool)->R<ProviderQuota>{
+    let exe=executable()?;
+    let work=root.join("prewarm-work");let _=fs::create_dir_all(&work);
+    let q=query(&exe,&work,stop)?;
+    Ok(ProviderQuota{
+        five_pct:quota::codex_remaining_pct(q.five.used),
+        five_reset:Some(q.five.reset),
+        week_pct:quota::codex_remaining_pct(q.week.used),
+        week_reset:Some(q.week.reset),
+    })
+}
 pub fn probe(root:&Path)->R<Outcome>{
     let exe=executable()?;let stop=AtomicBool::new(false);let q=query(&exe,root,&stop)?;
-    Ok(Outcome{due:0,sent:false,used:q.five.used,week:q.week.used,reset:q.five.reset,receipt:None,early_reset:false})
+    Ok(Outcome{due:0,sent:false,used:q.five.used,week:q.week.used,reset:q.five.reset,week_reset:q.week.reset,receipt:None,early_reset:false})
 }
 pub fn run(root:&Path,stop:&AtomicBool)->R<Outcome>{
     let exe=executable()?;
@@ -184,6 +205,6 @@ pub fn run(root:&Path,stop:&AtomicBool)->R<Outcome>{
             (at.saturating_add(WINDOW).saturating_add(NO_WINDOW),Some(receipt))
         }
     };
-    Ok(Outcome{due:next_check(at,due),sent:receipt.is_some(),used:q.five.used,week:q.week.used,reset:q.five.reset,receipt,early_reset:special})
+    Ok(Outcome{due:next_check(at,due),sent:receipt.is_some(),used:q.five.used,week:q.week.used,reset:q.five.reset,week_reset:q.week.reset,receipt,early_reset:special})
 }
 #[cfg(test)]mod tests{include!("prewarm_tests.rs");}
