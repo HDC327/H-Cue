@@ -94,7 +94,7 @@ impl App{
   if cancelled{self.schedule_warm(0);return}
   match result{
    Ok(o)=>{self.warm_light=Light::Connected;self.warm_failures=0;
-    native::log("prewarm",&format!("connected; five_used={}; week_used={}; reset={}; next={}; sent={}",o.used,o.week,o.reset,o.due,o.sent));
+    native::log("prewarm",&format!("connected; five_used={}; week_used={}; reset={}; next={}; sent={}; early_reset={}",o.used,o.week,o.reset,o.due,o.sent,o.early_reset));
     if let Some(r)=o.receipt{native::log("prewarm-receipt",&format!("session={}; exit=0; turn.completed; output_tokens={}; time={}",r.id,r.output_tokens,prewarm::now()));}
     self.schedule_warm(o.due.saturating_sub(prewarm::now()).max(1));}
    Err(e)=>{self.warm_light=Light::Error;self.warm_failures=self.warm_failures.saturating_add(1);native::log("prewarm",&e);

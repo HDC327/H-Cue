@@ -6,6 +6,7 @@ use std::os::windows::process::CommandExt;
 
 const WINDOW:u64=5*3600;
 const NO_WINDOW:u64=5;
+const PATROL:u64=30*60;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Light { Off, Connected, Error }
 #[derive(Clone,Copy,Debug)] struct Window { used:f64, reset:u64 }
 #[derive(Clone,Copy,Debug)] struct Quota { five:Window, week:Window }
@@ -37,7 +38,27 @@ fn decision(q:Quota,now:u64,last:u64)->R<Action>{
     if last!=0 && last.saturating_add(WINDOW)>now{return Ok(Action::Wait(last.saturating_add(WINDOW)))}
     Ok(Action::Ping)
 }
-pub fn retry_delay(failures:u8)->Option<u64>{match failures{1=>Some(60),2=>Some(300),3=>Some(900),_=>None}}
+fn next_check(at:u64,due:u64)->u64{due.min(at.saturating_add(PATROL))}
+fn early_reset(q:Quota,at:u64,previous:Option<Quota>)->bool{
+    let Some(old)=previous else{return false};
+    // A new official window before the old deadline, with replenishment evidence.
+    // Timestamp moves alone and rounded zero usage do not lift the duplicate guard.
+    q.five.used==0. && old.five.reset>at && q.five.reset>old.five.reset.saturating_add(60)
+        && q.five.reset<=at.saturating_add(WINDOW+120)
+        && (old.five.used>0. || (old.week.used>0. && q.week.used==0. && q.week.reset>old.week.reset.saturating_add(60)))
+}
+fn patrol_decision(q:Quota,at:u64,last:u64,previous:Option<Quota>)->R<Action>{
+    decision(q,at,if early_reset(q,at,previous){0}else{last})
+}
+fn observation_text(q:Quota)->String{format!("{} {} {} {}",q.five.used,q.five.reset,q.week.used,q.week.reset)}
+fn parse_observation(s:&str)->Option<Quota>{
+    let mut p=s.split_whitespace();
+    let five=Window{used:p.next()?.parse().ok()?,reset:p.next()?.parse().ok()?};
+    let week=Window{used:p.next()?.parse().ok()?,reset:p.next()?.parse().ok()?};
+    if p.next().is_some() || !(0.0..=100.0).contains(&five.used) || !(0.0..=100.0).contains(&week.used) || five.reset==0 || week.reset==0{return None}
+    Some(Quota{five,week})
+}
+pub fn retry_delay(failures:u8)->Option<u64>{match failures{1=>Some(60),2=>Some(300),3=>Some(900),_=>Some(PATROL)}}
 pub fn now()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()}
 pub fn enabled(root:&Path)->bool{fs::read_to_string(root.join("prewarm-enabled.txt")).is_ok_and(|s|s.trim()=="1")}
 pub fn save_enabled(root:&Path,on:bool)->R<()>{atomic(&root.join("prewarm-enabled.txt"),if on{"1"}else{"0"})}
@@ -135,17 +156,25 @@ fn ping(exe:&Path,root:&Path,stop:&AtomicBool)->R<Completion>{
     }
     Err("预热已取消或超时".into())
 }
-#[derive(Debug)]pub struct Outcome{pub due:u64,pub sent:bool,pub used:f64,pub week:f64,pub reset:u64,pub receipt:Option<Completion>}
+#[derive(Debug)]pub struct Outcome{pub due:u64,pub sent:bool,pub used:f64,pub week:f64,pub reset:u64,pub receipt:Option<Completion>,pub early_reset:bool}
 pub fn probe(root:&Path)->R<Outcome>{
     let exe=executable()?;let stop=AtomicBool::new(false);let q=query(&exe,root,&stop)?;
-    Ok(Outcome{due:0,sent:false,used:q.five.used,week:q.week.used,reset:q.five.reset,receipt:None})
+    Ok(Outcome{due:0,sent:false,used:q.five.used,week:q.week.used,reset:q.five.reset,receipt:None,early_reset:false})
 }
 pub fn run(root:&Path,stop:&AtomicBool)->R<Outcome>{
     let exe=executable()?;
     let work=root.join("prewarm-work");fs::create_dir_all(&work).map_err(|_|"无法建立独立预热目录")?;
     let q=query(&exe,&work,stop)?;let at=now();let last=last_attempt(root)?;
     if stop.load(Ordering::Acquire){return Err("已关闭预热".into())}
-    let (due,receipt)=match decision(q,at,last)?{
+        let observation=root.join("prewarm-observed.txt");
+    let old=fs::read_to_string(&observation).ok();
+    let previous=old.as_deref().and_then(parse_observation);
+    let special=early_reset(q,at,previous);
+    let action=patrol_decision(q,at,last,previous)?;
+    // Consume the observed transition before any request; an uncertain attempt remains guarded.
+    let snapshot=observation_text(q);
+    if old.as_deref()!=Some(snapshot.as_str()){atomic(&observation,&snapshot)?;}
+    let (due,receipt)=match action{
         Action::Wait(t)=>(t,None),
         Action::Ping=>{
             // Persist the attempt before sending. An ambiguous completion never causes a duplicate.
@@ -155,6 +184,6 @@ pub fn run(root:&Path,stop:&AtomicBool)->R<Outcome>{
             (at.saturating_add(WINDOW).saturating_add(NO_WINDOW),Some(receipt))
         }
     };
-    Ok(Outcome{due,sent:receipt.is_some(),used:q.five.used,week:q.week.used,reset:q.five.reset,receipt})
+    Ok(Outcome{due:next_check(at,due),sent:receipt.is_some(),used:q.five.used,week:q.week.used,reset:q.five.reset,receipt,early_reset:special})
 }
 #[cfg(test)]mod tests{include!("prewarm_tests.rs");}
