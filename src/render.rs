@@ -106,14 +106,14 @@ impl Surface{
 impl Drop for Surface{fn drop(&mut self){unsafe{SelectObject(self.dc,self.old);for (_,font) in self.fonts.drain(){DeleteObject(font as HGDIOBJ);}DeleteObject(self.bmp as HGDIOBJ);DeleteDC(self.dc);}}}
 pub unsafe fn capsule(hover:bool,light:Light)->Result<Surface,String>{
  let mut s=Surface::new(CAP_W,CAP_H)?;s.round(0,0,CAP_W,CAP_H,15.0,if hover{0x5b7595}else{0x465d7b});
- let label="AI 提示词";let text_w=s.measure(label,13,true).clamp(1,CAP_W-28);
+ let label="AI工具箱";let text_w=s.measure(label,13,true).clamp(1,CAP_W-28);
  let group_w=7+5+text_w;let x=(CAP_W-group_w)/2;
  s.round(x,11,7,7,3.5,lamp(light));s.text(label,x+12,4,text_w+2,22,13,true,TEXT,false);Ok(s)
 }
 pub unsafe fn panel(items:&[Prompt],stage:usize,scroll:usize,hover:Hit,busy:bool,status:&str,enabled:bool,light:Light)->Result<Surface,String>{
  let display=displayed(items,stage,scroll);let h=panel_height(display.len());let footer=h-FOOTER;let mut s=Surface::new(W,h)?;
  s.round(0,0,W,h,10.0,BORDER);s.round(1,1,W-2,h-2,9.0,PANEL);
- s.text("AI 提示词",20,13,90,28,17,true,TEXT,false);
+ s.text("AI工具箱",20,13,90,28,17,true,TEXT,false);
  if !status.is_empty(){s.text(status,114,13,168,28,12,false,MUTED,false);}
  s.round(WARM_X,SYNC_Y,WARM_W,SYNC_H,7.0,if hover==Hit::Prewarm{HOVER}else if enabled{0x344148}else{0x30343e});
  s.round(WARM_X+10,SYNC_Y+12,8,8,4.0,lamp(light));

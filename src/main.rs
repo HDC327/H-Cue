@@ -5,6 +5,8 @@ use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,System::{LibraryLoader::
 use promptbox_rust::{self as bank,Prompt,R,CoverMode};
 use render::{Hit,wide,W,CAP_W,CAP_H,MAX_ROWS};
 use bank::prewarm::{self,Light,Outcome};
+use bank::agy;
+const AGY_TIMER:usize=6;const MSG_AGY:u32=WM_APP+7;
 const WARM_TIMER:usize=5;const MSG_WARM:u32=WM_APP+6;
 const CAPS:&str="HDC.RustPromptCapsule.V3";const PANEL:&str="HDC.RustPromptFlyout.V3";const TICK:usize=1;const HIDE:usize=2;const STATUS:usize=3;const RECOVER:usize=4;const MSG_FOREGROUND:u32=WM_APP+5;const STATUS_MS:u32=2400;const SHOW:u32=WM_APP+4;const WM_MOUSELEAVE:u32=0x02A3;
 const MSG_SYNC:u32=WM_APP+3;
@@ -12,14 +14,14 @@ static CAP_FOR_EVENT:AtomicIsize=AtomicIsize::new(0);
 unsafe extern "system" fn foreground_event(_:HWINEVENTHOOK,_:u32,_:HWND,_:i32,_:i32,_:u32,_:u32){
  let cap=CAP_FOR_EVENT.load(Ordering::Relaxed);if cap!=0{PostMessageW(cap as HWND,MSG_FOREGROUND,0,0);}
 }
-struct App{cap:HWND,panel:HWND,items:Vec<Prompt>,stage:usize,scroll:usize,panel_open:bool,cap_hover:bool,hover:Hit,modal:bool,busy:bool,status:String,status_start:Option<Instant>,drag:Option<(i32,i32)>,dragged:bool,hide_start:Option<Instant>,bar:RECT,x:i32,remember_x:i32,y:i32,rx:Receiver<R<String>>,tx:Sender<R<String>>,last_hit:Option<bool>,cover_mode:CoverMode,recovery_until:Option<Instant>,root:std::path::PathBuf,warm_enabled:bool,warm_light:Light,warm_failures:u8,warm_cancel:Option<Arc<AtomicBool>>,warm_worker:Option<thread::JoinHandle<()>>,warm_tx:Sender<R<Outcome>>,warm_rx:Receiver<R<Outcome>>}thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
+struct App{cap:HWND,panel:HWND,items:Vec<Prompt>,stage:usize,scroll:usize,panel_open:bool,cap_hover:bool,hover:Hit,modal:bool,busy:bool,status:String,status_start:Option<Instant>,drag:Option<(i32,i32)>,dragged:bool,hide_start:Option<Instant>,bar:RECT,x:i32,remember_x:i32,y:i32,rx:Receiver<R<String>>,tx:Sender<R<String>>,last_hit:Option<bool>,cover_mode:CoverMode,recovery_until:Option<Instant>,root:std::path::PathBuf,warm_enabled:bool,warm_light:Light,warm_failures:u8,warm_cancel:Option<Arc<AtomicBool>>,warm_worker:Option<thread::JoinHandle<()>>,warm_tx:Sender<R<Outcome>>,warm_rx:Receiver<R<Outcome>>,agy_mask:u8,agy_lights:[Light;2],agy_cancel:Option<Arc<AtomicBool>>,agy_worker:Option<thread::JoinHandle<()>>,agy_tx:Sender<agy::Results>,agy_rx:Receiver<agy::Results>}thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 impl App{
- unsafe fn render_cap(&self){if let Ok(s)=render::capsule(self.cap_hover,self.warm_light){let _=s.update(self.cap,self.x,self.y);}}
+ unsafe fn render_cap(&self){if let Ok(s)=render::capsule(self.cap_hover,self.combined_light()){let _=s.update(self.cap,self.x,self.y);}}
  unsafe fn panel_position(&self,h:i32)->(i32,i32){
   let(_,work)=native::screen_at(POINT{x:self.x,y:self.y});
   bank::flyout_position((self.x,self.y,self.x+CAP_W,self.y+CAP_H),(work.left,work.top,work.right,work.bottom),W,h)
  }
- unsafe fn redraw(&mut self){if !self.panel_open{return}if let Ok(s)=render::panel(&self.items,self.stage,self.scroll,self.hover,self.busy,&self.status,self.warm_enabled,self.warm_light){let (x,y)=self.panel_position(s.h);let _=s.update(self.panel,x,y);}} unsafe fn place(&mut self){
+ unsafe fn redraw(&mut self){if !self.panel_open{return}if let Ok(s)=render::panel(&self.items,self.stage,self.scroll,self.hover,self.busy,&self.status,self.warm_enabled||self.agy_mask!=0,self.combined_light()){let (x,y)=self.panel_position(s.h);let _=s.update(self.panel,x,y);}} unsafe fn place(&mut self){
   self.bar=native::taskbar();if self.bar.right-self.bar.left<CAP_W||self.bar.bottom-self.bar.top<12{return;}
   self.x=self.remember_x.clamp(self.bar.left+5,(self.bar.right-CAP_W-5).max(self.bar.left+5));self.y=self.bar.top+(self.bar.bottom-self.bar.top-CAP_H).max(0)/2;
   self.render_cap();self.ensure_cap();
@@ -72,7 +74,7 @@ impl App{
   KillTimer(self.cap,WARM_TIMER);
   if self.warm_enabled{SetTimer(self.cap,WARM_TIMER,seconds.saturating_mul(1000).clamp(10,2_000_000_000) as u32,None);}
  }
- unsafe fn toggle_warm(&mut self){
+ unsafe fn toggle_codex(&mut self){
   let on=!self.warm_enabled;
   if prewarm::save_enabled(&self.root,on).is_err(){self.warm_light=Light::Error;native::log("prewarm","无法保存开关");self.render_cap();self.redraw();return}
   self.warm_enabled=on;self.warm_failures=0;self.warm_light=Light::Off;
@@ -102,6 +104,58 @@ impl App{
   }
   self.render_cap();self.redraw();
  }
+
+ unsafe fn combined_light(&self)->Light{
+  let mut lights=Vec::new();if self.warm_enabled{lights.push(self.warm_light)}
+  for i in 0..2{if self.agy_mask&(1<<i)!=0{lights.push(self.agy_lights[i]);}}
+  if lights.contains(&Light::Error){Light::Error}else if !lights.is_empty()&&lights.iter().all(|l|*l==Light::Connected){Light::Connected}else{Light::Off}
+ }
+ unsafe fn toggle_warm(&mut self){
+  self.modal=true;self.cancel_hide();
+  let menu=CreatePopupMenu();
+  if menu.is_null(){self.modal=false;return}
+  let status=|enabled:bool,light:Light|if !enabled{"关闭"}else{match light{Light::Off=>"检查中",Light::Connected=>"已连接",Light::Error=>"异常"}};
+  AppendMenuW(menu,MF_STRING|if self.warm_enabled{MF_CHECKED}else{0},1,wide(&format!("Codex · {}",status(self.warm_enabled,self.warm_light))).as_ptr());
+  for i in 0..2{let on=self.agy_mask&(1<<i)!=0;AppendMenuW(menu,MF_STRING|if on{MF_CHECKED}else{0},(i+2) as usize,wide(&format!("{} · {}",agy::NAMES[i],status(on,self.agy_lights[i]))).as_ptr());}
+  let q=native::cursor();SetForegroundWindow(self.cap);
+  let c=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,q.x,q.y,0,self.cap,null());DestroyMenu(menu);self.modal=false;
+  match c{1=>self.toggle_codex(),2|3=>self.toggle_agy((c-2) as usize),_=>{}}
+  self.schedule_hide();
+ }
+ unsafe fn schedule_agy(&self,seconds:u64){
+  KillTimer(self.cap,AGY_TIMER);
+  if self.agy_mask!=0{SetTimer(self.cap,AGY_TIMER,seconds.saturating_mul(1000).clamp(10,2_000_000_000) as u32,None);}
+ }
+ unsafe fn toggle_agy(&mut self,i:usize){
+  let mask=self.agy_mask^(1<<i);
+  if agy::save_enabled(&self.root,mask).is_err(){native::log("agy","无法保存开关");return}
+  self.agy_mask=mask;self.agy_lights[i]=Light::Off;
+  if let Some(c)=&self.agy_cancel{c.store(true,Ordering::Release);}
+  else{self.schedule_agy(0);}
+  if mask==0{KillTimer(self.cap,AGY_TIMER);}
+  self.render_cap();self.redraw();
+ }
+ unsafe fn agy_tick(&mut self){
+  KillTimer(self.cap,AGY_TIMER);if self.agy_mask==0||self.agy_cancel.is_some(){return}
+  let stop=Arc::new(AtomicBool::new(false));self.agy_cancel=Some(stop.clone());
+  let mask=self.agy_mask;let root=self.root.clone();let tx=self.agy_tx.clone();let cap=self.cap as usize;
+  self.agy_worker=Some(thread::spawn(move||{let _=tx.send(agy::run(&root,mask,&stop));unsafe{PostMessageW(cap as HWND,MSG_AGY,0,0);}}));
+ }
+ unsafe fn agy_finished(&mut self){
+  let Ok(results)=self.agy_rx.try_recv() else{return};
+  if let Some(w)=self.agy_worker.take(){let _=w.join();}
+  let cancelled=self.agy_cancel.take().is_some_and(|c|c.load(Ordering::Acquire));
+  if self.agy_mask==0{return}if cancelled{self.schedule_agy(0);return}
+  let at=prewarm::now();let mut next=at+1800;
+  for (i,r) in results{if self.agy_mask&(1<<i)==0{continue}
+   match r{Ok(o)=>{self.agy_lights[i]=Light::Connected;next=next.min(o.due);
+    native::log("agy",&format!("{} connected; five_left={:.4}; week_left={:.4}; reset={:?}; due={}; sent={}",agy::NAMES[i],o.left,o.week,o.reset,o.due,o.receipt.is_some()));
+    if let Some((id,tokens))=o.receipt{native::log("agy-receipt",&format!("{} session={}; exit=0; SUCCESS; output_tokens={}; time={}",agy::NAMES[i],id,tokens,prewarm::now()));}
+   },Err(e)=>{self.agy_lights[i]=Light::Error;native::log("agy",&format!("{}: {}",agy::NAMES[i],e));}}
+  }
+  self.schedule_agy(next.saturating_sub(prewarm::now()).max(1));self.render_cap();self.redraw();
+ }
+
  unsafe fn run_sync(&mut self){
   if self.busy{return}KillTimer(self.cap,STATUS);self.status_start=None;self.busy=true;self.status="同步中".into();self.redraw();
   let tx=self.tx.clone();let cap=self.cap as usize;let root=self.root.clone();
@@ -117,7 +171,7 @@ impl App{
    self.redraw();
   }
  } unsafe fn right_cap(&mut self){
-  self.modal=true;self.hide();let menu=CreatePopupMenu();AppendMenuW(menu,MF_STRING,1,wide("退出提示词工具").as_ptr());let q=native::cursor();SetForegroundWindow(self.cap);let c=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,q.x,q.y,0,self.cap,null());DestroyMenu(menu);self.modal=false;if c==1{PostQuitMessage(0);}
+  self.modal=true;self.hide();let menu=CreatePopupMenu();AppendMenuW(menu,MF_STRING,1,wide("退出AI工具箱").as_ptr());let q=native::cursor();SetForegroundWindow(self.cap);let c=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,q.x,q.y,0,self.cap,null());DestroyMenu(menu);self.modal=false;if c==1{PostQuitMessage(0);}
  }
  unsafe fn wheel(&mut self,w:WPARAM){let delta=((w>>16) as u16 as i16) as i32;let max=self.items.iter().filter(|x|x.stage==self.stage).count().saturating_sub(MAX_ROWS);if delta<0{self.scroll=(self.scroll+1).min(max)}else{self.scroll=self.scroll.saturating_sub(1)}self.hover=Hit::None;self.redraw();}
 }
@@ -153,6 +207,7 @@ unsafe extern "system" fn wnd(h:HWND,m:u32,w:WPARAM,l:LPARAM)->LRESULT{
      TICK=>{let bar=native::taskbar();if bar.left!=a.bar.left||bar.right!=a.bar.right||bar.top!=a.bar.top||bar.bottom!=a.bar.bottom{a.place();}else{a.ensure_cap();}},
      HIDE=>{let q=native::cursor();let inside_cap=native::contains(native::rect(a.cap),q);let inside_panel=a.panel_open&&native::contains(native::rect(a.panel),q);let elapsed=a.hide_start.map(|x|x.elapsed().as_millis() as u64).unwrap_or(350);if bank::should_hide(elapsed,inside_cap,inside_panel,a.modal){a.hide();a.ensure_cap();}else if inside_cap||inside_panel||a.modal{a.cancel_hide();}},
      WARM_TIMER=>{a.warm_tick();},
+     AGY_TIMER=>{a.agy_tick();},
      RECOVER=>{if a.recovery_until.is_some_and(|until|Instant::now()<until){a.ensure_cap();}else{a.stop_recovery();}},
      STATUS=>{if let Some(start)=a.status_start{if start.elapsed().as_millis()>=STATUS_MS as u128{KillTimer(a.cap,STATUS);a.status_start=None;if a.status=="同步完成"{a.status.clear();a.redraw();native::log("sync",&format!("status cleared after {}ms",start.elapsed().as_millis()));}}}else{KillTimer(a.cap,STATUS);}},
      _=>{}
@@ -161,6 +216,7 @@ unsafe extern "system" fn wnd(h:HWND,m:u32,w:WPARAM,l:LPARAM)->LRESULT{
    MSG_FOREGROUND=>{a.ensure_cap();return Some(0)}
    MSG_SYNC=>{a.synced();return Some(0)}
    MSG_WARM=>{a.warm_finished();return Some(0)}
+   MSG_AGY=>{a.agy_finished();return Some(0)}
    WM_CLOSE=>{if cap{PostQuitMessage(0);}else{a.hide();}return Some(0)}
    WM_DESTROY=>{if cap{PostQuitMessage(0);}return Some(0)}
    _=>{}
@@ -191,6 +247,8 @@ unsafe fn selftest()->R<String>{
  if args.iter().any(|a|a=="--prewarm-probe"){let r=prewarm::probe(&bank::root());native::log("prewarm-probe",&match &r{Ok(o)=>format!("PASS official RPC; five_used={}; week_used={}; reset={}",o.used,o.week,o.reset),Err(e)=>format!("FAIL {e}")});std::process::exit(if r.is_ok(){0}else{1});}
  #[cfg(feature="diagnostics")]
  if args.iter().any(|a|a=="--self-test"){let r=selftest();native::log("selftest",&match &r{Ok(s)=>s.clone(),Err(e)=>format!("FAIL: {e}")});std::process::exit(if r.is_ok(){0}else{1});}
+ #[cfg(feature="diagnostics")]
+ if args.iter().any(|a|a=="--agy-probe"){let r=agy::probe(&bank::root());native::log("agy-probe",&match &r{Ok(o)=>format!("PASS {o}"),Err(e)=>format!("FAIL {e}")});std::process::exit(if r.is_ok(){0}else{1});}
  let mutex=CreateMutexW(null(),1,wide(r"Local\HDC.PromptBox.RustV3").as_ptr());if mutex.is_null(){return}
  if GetLastError()==ERROR_ALREADY_EXISTS{
    if args.iter().any(|a|a=="--show"){let h=FindWindowW(wide(CAPS).as_ptr(),null());if !h.is_null(){PostMessageW(h,SHOW as u32,0,0);}}
@@ -198,16 +256,16 @@ unsafe fn selftest()->R<String>{
  }
  let root=bank::root();
  let items=match bank::load(&root){Ok(v)=>v,Err(e)=>{native::log("runtime",&format!("ERROR {e}"));CloseHandle(mutex);return}};
- let cap=create_window(CAPS,"AI 提示词 Rust",CAP_W,CAP_H);let panel=create_window(PANEL,"AI 提示词库 Rust",W,420);
+ let cap=create_window(CAPS,"AI工具箱",CAP_W,CAP_H);let panel=create_window(PANEL,"AI工具箱",W,420);
  if cap.is_null()||panel.is_null(){native::log("runtime","ERROR native windows");CloseHandle(mutex);return}
- let bar=native::taskbar();let x=fs::read_to_string(root.join("capsule-x.txt")).ok().and_then(|s|s.trim().parse().ok()).unwrap_or(bar.right-940);let (tx,rx)=mpsc::channel();let (warm_tx,warm_rx)=mpsc::channel();let warm_enabled=prewarm::enabled(&root);
- let a=App{cap,panel,items,stage:0,scroll:0,panel_open:false,cap_hover:false,hover:Hit::None,modal:false,busy:false,status:String::new(),status_start:None,drag:None,dragged:false,hide_start:None,bar,x,remember_x:x,y:bar.top,rx,tx,last_hit:None,cover_mode:CoverMode::Normal,recovery_until:None,root,warm_enabled,warm_light:Light::Off,warm_failures:0,warm_cancel:None,warm_worker:None,warm_tx,warm_rx};
+ let bar=native::taskbar();let x=fs::read_to_string(root.join("capsule-x.txt")).ok().and_then(|s|s.trim().parse().ok()).unwrap_or(bar.right-940);let (tx,rx)=mpsc::channel();let (warm_tx,warm_rx)=mpsc::channel();let warm_enabled=prewarm::enabled(&root);let agy_mask=agy::enabled(&root);let (agy_tx,agy_rx)=mpsc::channel();
+ let a=App{cap,panel,items,stage:0,scroll:0,panel_open:false,cap_hover:false,hover:Hit::None,modal:false,busy:false,status:String::new(),status_start:None,drag:None,dragged:false,hide_start:None,bar,x,remember_x:x,y:bar.top,rx,tx,last_hit:None,cover_mode:CoverMode::Normal,recovery_until:None,root,warm_enabled,warm_light:Light::Off,warm_failures:0,warm_cancel:None,warm_worker:None,warm_tx,warm_rx,agy_mask,agy_lights:[Light::Off;2],agy_cancel:None,agy_worker:None,agy_tx,agy_rx};
  APP.with(|c|*c.borrow_mut()=Some(a));
- APP.with(|c|{let mut c=c.borrow_mut();let a=c.as_mut().unwrap();a.place();if a.warm_enabled{a.schedule_warm(0);}if args.iter().any(|x|x=="--show"){a.open();}});
+ APP.with(|c|{let mut c=c.borrow_mut();let a=c.as_mut().unwrap();a.place();if a.warm_enabled{a.schedule_warm(0);}if a.agy_mask!=0{a.schedule_agy(0);}if args.iter().any(|x|x=="--show"){a.open();}});
  CAP_FOR_EVENT.store(cap as isize,Ordering::Relaxed);
  let hook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,null_mut(),Some(foreground_event),0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
  SetTimer(cap,TICK,850,None);
  native::log("runtime",&format!("RUNNING RUST V7 READONLY; pid={}; no global hotkey; hover_delay=350ms; foreground_hook={}; native layered",std::process::id(),!hook.is_null()));
  let mut msg:MSG=std::mem::zeroed();while GetMessageW(&mut msg,null_mut(),0,0)>0{TranslateMessage(&msg);DispatchMessageW(&msg);}
- CAP_FOR_EVENT.store(0,Ordering::Relaxed);if !hook.is_null(){UnhookWinEvent(hook);}KillTimer(cap,TICK);KillTimer(cap,HIDE);KillTimer(cap,STATUS);KillTimer(cap,RECOVER);KillTimer(cap,WARM_TIMER);APP.with(|c|{if let Some(a)=c.borrow_mut().as_mut(){if let Some(s)=&a.warm_cancel{s.store(true,Ordering::Release);}if let Some(w)=a.warm_worker.take(){let _=w.join();}}});DestroyWindow(panel);DestroyWindow(cap);ReleaseMutex(mutex);CloseHandle(mutex);
+ CAP_FOR_EVENT.store(0,Ordering::Relaxed);if !hook.is_null(){UnhookWinEvent(hook);}KillTimer(cap,TICK);KillTimer(cap,HIDE);KillTimer(cap,STATUS);KillTimer(cap,RECOVER);KillTimer(cap,WARM_TIMER);KillTimer(cap,AGY_TIMER);APP.with(|c|{if let Some(a)=c.borrow_mut().as_mut(){if let Some(s)=&a.warm_cancel{s.store(true,Ordering::Release);}if let Some(s)=&a.agy_cancel{s.store(true,Ordering::Release);}if let Some(w)=a.warm_worker.take(){let _=w.join();}if let Some(w)=a.agy_worker.take(){let _=w.join();}}});DestroyWindow(panel);DestroyWindow(cap);ReleaseMutex(mutex);CloseHandle(mutex);
 }}
