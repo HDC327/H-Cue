@@ -1,0 +1,1740 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>H-Cue v1.2 可交互 UI 原型 — 混排多槽位与临时副桌隔离</title>
+<style>
+  :root {
+    --panel: #252830;
+    --border: #3F4550;
+    --line: #333842;
+    --text: #F5F6F9;
+    --muted: #9FA9B8;
+    --cyan: #65CCE6;
+    --hover: #353A44;
+    --btn-idle: #30343E;
+    --btn-on: #344148;
+    --tab-on: #344B57;
+    --track: #363C48;
+    --tick: #E6EDF7;
+    --capsule: #465D7B;
+    --capsule-hover: #5B7595;
+    --red: #FF7C82;
+    --amber: #F2B866;
+    --green: #68DFA0;
+    --off: #ADB6C5;
+    --task-active: #8B9CFF;
+    --font: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+
+  body {
+    font-family: var(--font);
+    background: #14171E;
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow-x: hidden;
+  }
+
+  .demo-bar {
+    background: #1B1F28;
+    border-bottom: 1px solid #2A303C;
+    padding: 10px 18px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    z-index: 20;
+  }
+
+  .demo-title {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .demo-title strong {
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 700;
+  }
+  .demo-badge {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: #2A3342;
+    color: var(--cyan);
+    border: 1px solid #35475C;
+  }
+
+  .demo-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .sim-btn {
+    background: #282E3A;
+    color: var(--text);
+    border: 1px solid #3B4354;
+    border-radius: 6px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-family: var(--font);
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .sim-btn:hover { background: #343C4C; border-color: #505B72; }
+  .sim-btn.primary { background: #2D3D4A; border-color: #41687A; color: #DCF4FB; }
+  .sim-btn.primary:hover { background: #364B5B; }
+  .sim-btn.warn { background: #3A342B; border-color: #6B5639; color: #FAE3BE; }
+  .sim-btn.warn:hover { background: #473F33; }
+  .sim-btn.ok { background: #263A34; border-color: #3B6A5A; color: #D2F7E6; }
+  .sim-btn.ok:hover { background: #2F4941; }
+  .sim-btn.active-toggle { background: #344B57; border-color: var(--cyan); color: var(--cyan); }
+
+  .wakelock-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: #202530;
+    border: 1px solid #313847;
+    color: var(--muted);
+  }
+  .wakelock-pill .wl-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--off);
+  }
+  .wakelock-pill.on {
+    border-color: #4B568A;
+    color: #DCE1FF;
+    background: #23283D;
+  }
+  .wakelock-pill.on .wl-dot {
+    background: var(--task-active);
+  }
+
+  .desktop-stage {
+    flex: 1;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: center;
+    padding: 24px 16px 58px;
+    background:
+      radial-gradient(circle at 20% 20%, rgba(70, 93, 123, 0.14) 0%, transparent 45%),
+      radial-gradient(circle at 80% 35%, rgba(101, 204, 230, 0.08) 0%, transparent 45%),
+      #14171E;
+    min-height: 670px;
+  }
+
+  .stage-hint {
+    position: absolute;
+    top: 16px;
+    left: 20px;
+    font-size: 12px;
+    color: #6F7A8D;
+    line-height: 1.65;
+    max-width: 340px;
+  }
+
+  .hud-anchor {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    transition: transform 0.05s linear;
+  }
+
+  .panel {
+    width: 436px;
+    max-width: calc(100vw - 20px);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    margin-bottom: 10px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    opacity: 1;
+    transform: translateY(0);
+    transition: opacity 0.14s ease, transform 0.14s ease;
+  }
+  .panel.hidden {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(6px);
+  }
+
+  .panel-header {
+    height: 56px;
+    padding: 0 16px 0 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    position: relative;
+    flex-shrink: 0;
+  }
+  .panel-header::after {
+    content: "";
+    position: absolute;
+    left: 16px;
+    right: 16px;
+    bottom: 0;
+    height: 1px;
+    background: var(--line);
+  }
+  .header-left {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    min-width: 0;
+  }
+  .panel-title {
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .header-status {
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 225px;
+  }
+  .header-status.ok { color: var(--cyan); }
+  .header-status.err { color: var(--red); }
+
+  .header-btn {
+    width: 56px;
+    height: 32px;
+    border-radius: 7px;
+    background: var(--btn-idle);
+    color: var(--text);
+    border: none;
+    font-size: 13px;
+    font-family: var(--font);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .header-btn:hover { background: var(--hover); }
+  .header-btn.invisible { visibility: hidden; pointer-events: none; }
+
+  .panel-body {
+    overflow-y: auto;
+    max-height: 530px;
+    scrollbar-width: thin;
+    scrollbar-color: #3F4550 transparent;
+  }
+  .panel-body::-webkit-scrollbar { width: 4px; }
+  .panel-body::-webkit-scrollbar-thumb { background: #3F4550; border-radius: 2px; }
+
+  .prompt-list { padding: 0 12px; }
+  .prompt-card {
+    height: 88px;
+    padding: 12px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 6px;
+  }
+  .prompt-card:hover { background: var(--hover); }
+  .prompt-card:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: 0;
+    height: 1px;
+    background: var(--line);
+  }
+  .prompt-card:hover::after { opacity: 0; }
+  .prompt-name {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .prompt-preview {
+    font-size: 13px;
+    font-weight: 400;
+    color: var(--muted);
+    line-height: 1.42;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .quota-body { padding: 8px 14px 4px; }
+
+  .router-bar {
+    height: 28px;
+    border-radius: 7px;
+    padding: 0 10px;
+    margin-bottom: 8px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    border: 1px solid #345562;
+    background: #2B3841;
+    color: #DCF4FB;
+  }
+  .router-bar .r-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--cyan);
+    flex-shrink: 0;
+  }
+  .router-bar.warn {
+    background: #393635;
+    border-color: #68563F;
+    color: #FAE3BE;
+  }
+  .router-bar.warn .r-dot { background: var(--amber); }
+  .router-bar.danger {
+    background: #3C3138;
+    border-color: #6E4449;
+    color: #FFD6D8;
+  }
+  .router-bar.danger .r-dot { background: var(--red); }
+  .router-text {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .provider-card {
+    padding: 10px 4px 10px;
+    position: relative;
+  }
+  .provider-card:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: 2px;
+    right: 2px;
+    bottom: 0;
+    height: 1px;
+    background: var(--line);
+  }
+  .provider-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 9px;
+  }
+  .provider-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .provider-name { font-size: 14px; font-weight: 700; color: var(--text); }
+  .provider-tag { font-size: 12px; color: var(--cyan); }
+  .provider-tag.err { color: var(--red); }
+
+  .provider-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .arm-btn {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 7px;
+    background: var(--btn-idle);
+    color: var(--muted);
+    border: none;
+    font-size: 12px;
+    font-family: var(--font);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .arm-btn:hover { background: var(--hover); color: var(--text); }
+
+  .warm-btn {
+    width: 74px;
+    height: 28px;
+    border-radius: 7px;
+    background: var(--btn-idle);
+    color: var(--muted);
+    border: none;
+    font-size: 12px;
+    font-family: var(--font);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+  .warm-btn:hover { background: var(--hover); }
+  .warm-btn.on { background: var(--btn-on); color: var(--text); }
+  .warm-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--off); }
+
+  .quota-row {
+    display: flex;
+    align-items: center;
+    height: 20px;
+    margin-bottom: 4px;
+  }
+  .quota-label { width: 48px; font-size: 12px; color: var(--muted); flex-shrink: 0; }
+  .bar-track {
+    width: 176px;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--track);
+    position: relative;
+    flex-shrink: 0;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 3px;
+    background: var(--cyan);
+    transition: width 0.25s ease, background 0.2s ease;
+  }
+  .bar-fill.green { background: var(--green); }
+  .bar-fill.amber { background: var(--amber); }
+  .bar-fill.red { background: var(--red); }
+  .week-tick {
+    position: absolute;
+    top: -3px;
+    width: 2px;
+    height: 12px;
+    background: var(--tick);
+    border-radius: 1px;
+    transform: translateX(-1px);
+  }
+  .quota-meta {
+    flex: 1;
+    text-align: right;
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding-left: 8px;
+  }
+  .quota-meta .pace-fast { color: var(--amber); }
+
+  .error-hint { font-size: 12px; color: var(--muted); padding: 8px 0 6px; }
+
+  /* 多槽位混排任务列表（24px 高纯色极简行） */
+  .task-slots {
+    margin-top: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .task-row {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 5px;
+    background: #2B2F39;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 12px;
+  }
+  .task-row.running { background: #2B3146; }
+  .task-row.paused { background: #35322D; }
+  .task-row.done { background: #28363B; cursor: pointer; }
+  .task-row.done:hover { background: #304248; }
+  .task-row.failed { background: #382B30; }
+
+  .task-left {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    flex: 1;
+  }
+  .task-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--task-active);
+  }
+  .task-dot.running {
+    background: var(--task-active);
+    animation: pulseDot 1.2s ease-in-out infinite;
+  }
+  .task-dot.paused { background: var(--amber); }
+  .task-dot.done { background: var(--cyan); }
+  .task-dot.failed { background: var(--red); }
+
+  @keyframes pulseDot {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.3; }
+  }
+
+  .task-idx { color: #7D8798; font-size: 11px; flex-shrink: 0; }
+  .kind-pill {
+    font-size: 10px;
+    padding: 1px 4px;
+    border-radius: 3px;
+    flex-shrink: 0;
+    background: #323947;
+    color: #C7D0DF;
+  }
+  .kind-pill.resume {
+    background: #3D382B;
+    color: #F2B866;
+  }
+  .kind-pill.newspec {
+    background: #2A3A44;
+    color: #65CCE6;
+  }
+  .task-name {
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .task-sub {
+    color: var(--muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+    font-size: 11px;
+  }
+  .task-row.failed .task-sub { color: var(--red); }
+  .task-row.done .task-sub { color: var(--cyan); }
+  .task-row.paused .task-sub { color: var(--amber); }
+
+  .task-controls {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .mini-link {
+    background: transparent;
+    border: none;
+    color: var(--muted);
+    font-size: 11px;
+    font-family: var(--font);
+    cursor: pointer;
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+  .mini-link:hover { color: var(--text); background: var(--hover); }
+
+  .resume-switch {
+    height: 18px;
+    padding: 0 6px;
+    border-radius: 4px;
+    border: none;
+    background: var(--btn-idle);
+    color: var(--muted);
+    font-size: 11px;
+    font-family: var(--font);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .resume-switch:hover { background: var(--hover); }
+  .resume-switch.on { background: var(--btn-on); color: var(--text); }
+  .resume-switch .sw-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--off); }
+  .resume-switch.on .sw-dot { background: var(--green); }
+
+  .benefit-list { padding: 6px 12px; }
+  .benefit-row {
+    height: 64px;
+    padding: 10px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+    position: relative;
+  }
+  .benefit-row:hover { background: var(--hover); }
+  .benefit-row:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: 0;
+    height: 1px;
+    background: var(--line);
+  }
+  .benefit-row:hover::after { opacity: 0; }
+  .benefit-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .benefit-name { font-size: 14px; font-weight: 700; color: var(--text); }
+  .benefit-badge { font-size: 12px; color: var(--cyan); }
+  .benefit-desc { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .panel-footer {
+    height: 54px;
+    padding: 9px 10px 10px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    position: relative;
+    flex-shrink: 0;
+  }
+  .panel-footer::before {
+    content: "";
+    position: absolute;
+    left: 16px;
+    right: 16px;
+    top: 0;
+    height: 1px;
+    background: var(--line);
+  }
+  .tab-btn {
+    width: 80px;
+    height: 35px;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    font-size: 13px;
+    font-family: var(--font);
+    cursor: pointer;
+    flex: 1;
+  }
+  .tab-btn:hover { background: var(--hover); color: var(--text); }
+  .tab-btn.active { background: var(--tab-on); color: var(--cyan); }
+
+  .win-taskbar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 48px;
+    background: #1C2029;
+    border-top: 1px solid #2D3340;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 20px;
+    z-index: 15;
+  }
+  .taskbar-icons-left {
+    position: absolute;
+    left: 18px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: #778296;
+    font-size: 12px;
+  }
+  .tb-square {
+    width: 24px;
+    height: 24px;
+    border-radius: 5px;
+    background: #2A303D;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    color: #9FA9B8;
+  }
+  .taskbar-clock {
+    position: absolute;
+    right: 18px;
+    text-align: right;
+    font-size: 11px;
+    color: #9FA9B8;
+    line-height: 1.3;
+  }
+
+  .capsule {
+    width: 116px;
+    height: 30px;
+    border-radius: 15px;
+    background: var(--capsule);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    cursor: grab;
+    transition: background 0.15s;
+    position: relative;
+    z-index: 16;
+  }
+  .capsule:hover { background: var(--capsule-hover); }
+  .capsule:active { cursor: grabbing; }
+  .capsule-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--off); flex-shrink: 0; }
+  .capsule-dot.pulse { animation: pulseDot 1.2s ease-in-out infinite; }
+  .capsule-label { font-size: 13px; font-weight: 400; color: var(--text); letter-spacing: 0.2px; }
+
+  /* 预约弹窗（支持「新任务 .md」与「续跑卡住任务」双切页） */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(10, 12, 17, 0.68);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+    padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .file-dialog {
+    width: 468px;
+    max-width: 100%;
+    background: #252830;
+    border: 1px solid #3F4550;
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .fd-header {
+    padding: 13px 16px;
+    border-bottom: 1px solid #333842;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .fd-title { font-size: 14px; font-weight: 700; color: var(--text); }
+  .fd-close {
+    background: transparent;
+    border: none;
+    color: var(--muted);
+    font-size: 16px;
+    cursor: pointer;
+    padding: 0 4px;
+  }
+  .fd-close:hover { color: var(--text); }
+
+  .fd-mode-tabs {
+    display: flex;
+    gap: 6px;
+    padding: 10px 16px 0;
+  }
+  .fd-mode-btn {
+    flex: 1;
+    height: 30px;
+    border-radius: 6px;
+    border: 1px solid #383E4A;
+    background: #2C303A;
+    color: var(--muted);
+    font-size: 12px;
+    font-family: var(--font);
+    cursor: pointer;
+  }
+  .fd-mode-btn:hover { background: var(--hover); color: var(--text); }
+  .fd-mode-btn.active {
+    background: var(--tab-on);
+    border-color: #426A7D;
+    color: var(--cyan);
+  }
+
+  .fd-body {
+    padding: 12px 16px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .fd-note { font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .fd-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  .fd-item {
+    padding: 9px 10px;
+    border-radius: 7px;
+    background: #2C303A;
+    border: 1px solid transparent;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .fd-item:hover { background: #353A44; border-color: #485062; }
+  .fd-item-main { min-width: 0; }
+  .fd-item-name { font-size: 13px; color: var(--text); font-weight: 600; }
+  .fd-item-path { font-size: 11px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fd-item-tag {
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: #26343D;
+    color: var(--cyan);
+    flex-shrink: 0;
+  }
+  .fd-item-tag.resume-tag {
+    background: #3D382B;
+    color: var(--amber);
+  }
+  .fd-item-tag.nogit {
+    background: #3B2D32;
+    color: var(--red);
+  }
+  .fd-custom {
+    display: flex;
+    gap: 8px;
+    margin-top: 4px;
+    padding-top: 10px;
+    border-top: 1px solid #333842;
+  }
+  .fd-input {
+    flex: 1;
+    height: 32px;
+    border-radius: 6px;
+    border: 1px solid #3F4550;
+    background: #1E2128;
+    color: var(--text);
+    padding: 0 10px;
+    font-size: 12px;
+    font-family: var(--font);
+    outline: none;
+  }
+  .fd-input:focus { border-color: var(--cyan); }
+  .fd-submit {
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 6px;
+    border: none;
+    background: var(--tab-on);
+    color: var(--cyan);
+    font-size: 12px;
+    font-family: var(--font);
+    cursor: pointer;
+  }
+  .fd-submit:hover { background: #3D5765; }
+
+  .legend-bar {
+    position: absolute;
+    top: 16px;
+    right: 20px;
+    background: rgba(37, 40, 48, 0.86);
+    border: 1px solid #333842;
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 11px;
+    color: var(--muted);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-width: 230px;
+  }
+  .legend-title { font-size: 12px; font-weight: 700; color: var(--text); margin-bottom: 2px; }
+  .legend-row { display: flex; align-items: center; gap: 7px; }
+  .legend-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+
+  @media (max-width: 960px) {
+    .stage-hint, .legend-bar { display: none; }
+  }
+</style>
+</head>
+<body>
+
+  <div class="demo-bar">
+    <div class="demo-title">
+      <strong>H-Cue v1.2 交互原型</strong>
+      <span class="demo-badge">混排多槽位 · 临时副桌零拦截</span>
+      <span id="wakeLockPill" class="wakelock-pill on">
+        <span class="wl-dot"></span>
+        <span id="wakeLockText">Wake Lock：待发防休眠已生效</span>
+      </span>
+    </div>
+    <div class="demo-actions">
+      <button id="btnPinPanel" class="sim-btn active-toggle" type="button">面板：已锁定展开</button>
+      <button id="btnSimReset" class="sim-btn primary" type="button">模拟额度重置（+2m 混排串行）</button>
+      <button id="btnSimLimit" class="sim-btn warn" type="button">模拟中途限流暂停</button>
+      <button id="btnSimDirty" class="sim-btn ok" type="button">主目录有未保存改动时照常发射</button>
+      <button id="btnResetDemo" class="sim-btn" type="button">重置场景</button>
+    </div>
+  </div>
+
+  <div class="desktop-stage" id="desktopStage">
+    <div class="stage-hint">
+      <strong>体验提示：</strong><br>
+      1. Codex 当前混排了 <strong>#1 卡住续跑</strong> 与 <strong>#2 新任务 .md</strong>，点顶部「模拟额度重置」可看它们按序串行跑完。<br>
+      2. 点任意池「+ 预约」可自由切换挂载「新任务（临时副桌）」或「续跑卡住任务（原位接续）」。<br>
+      3. 新任务全程在临时副桌跑，即使主目录有未保存改动也 100% 照常发射、不碰你的文件。
+    </div>
+
+    <div class="legend-bar">
+      <div class="legend-title">胶囊状态灯优先级</div>
+      <div class="legend-row"><span class="legend-dot" style="background:#FF7C82"></span>1. 异常 / 任务失败</div>
+      <div class="legend-row"><span class="legend-dot" style="background:#8B9CFF"></span>2. 有待发或执行中（防休眠）</div>
+      <div class="legend-row"><span class="legend-dot" style="background:#F2B866"></span>3. 低额度预警（≤15%）</div>
+      <div class="legend-row"><span class="legend-dot" style="background:#65CCE6"></span>4. 刚回血 / 任务完工待验收</div>
+      <div class="legend-row"><span class="legend-dot" style="background:#68DFA0"></span>5. 自动预热已开启</div>
+      <div class="legend-row"><span class="legend-dot" style="background:#ADB6C5"></span>6. 空闲关闭</div>
+    </div>
+
+    <div class="hud-anchor" id="hudAnchor">
+      <div class="panel" id="panel">
+        <div class="panel-header">
+          <div class="header-left">
+            <div class="panel-title">AI工具箱</div>
+            <div class="header-status" id="headerStatus">刚刚更新</div>
+          </div>
+          <button class="header-btn" id="headerActionBtn" type="button">刷新</button>
+        </div>
+
+        <div class="panel-body" id="panelBody"></div>
+
+        <div class="panel-footer" id="panelFooter">
+          <button class="tab-btn" data-tab="0" type="button">需求</button>
+          <button class="tab-btn" data-tab="1" type="button">优化</button>
+          <button class="tab-btn" data-tab="2" type="button">验收</button>
+          <button class="tab-btn active" data-tab="3" type="button">额度</button>
+          <button class="tab-btn" data-tab="4" type="button">权益</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="win-taskbar" id="winTaskbar">
+    <div class="taskbar-icons-left">
+      <span class="tb-square">⊞</span>
+      <span class="tb-square">⌕</span>
+      <span class="tb-square">VS</span>
+    </div>
+    <div class="capsule" id="capsule" title="悬停展开面板，横向拖动调整位置">
+      <span class="capsule-dot" id="capsuleDot"></span>
+      <span class="capsule-label">AI工具箱</span>
+    </div>
+    <div class="taskbar-clock" id="taskbarClock">13:28<br>2026/12/28</div>
+  </div>
+
+  <!-- 预约模态框：支持「新任务 .md」与「续跑卡住任务」 -->
+  <div class="modal-backdrop" id="fileModal">
+    <div class="file-dialog">
+      <div class="fd-header">
+        <div class="fd-title" id="fdTitle">挂载预约槽位</div>
+        <button class="fd-close" id="fdClose" type="button">×</button>
+      </div>
+      <div class="fd-mode-tabs">
+        <button class="fd-mode-btn active" id="fdModeNew" type="button">新任务（选 .md · 临时副桌隔离）</button>
+        <button class="fd-mode-btn" id="fdModeResume" type="button">续跑卡住任务（选项目 · 原位接续）</button>
+      </div>
+      <div class="fd-body">
+        <div class="fd-note" id="fdNote"></div>
+        <div class="fd-list" id="fdList"></div>
+        <div class="fd-custom">
+          <input class="fd-input" id="fdCustomInput" type="text" placeholder="或输入自定义任务文件名，如 TASK-perf.md">
+          <button class="fd-submit" id="fdCustomAdd" type="button">挂载</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+(function() {
+  'use strict';
+
+  const PROMPTS = {
+    0: [
+      { id: 'p01', title: '动手前先对齐目标', body: '你先别动手，用你自己的话复述一下：你觉得我的目标是什么，我在解决什么问题，你觉得怎么样才算完成。看看我们对这件事的理解有没有偏差。' },
+      { id: 'p02', title: '采访式梳理需求', body: '我现在也没完全想清楚自己想要什么。请你来采访我，围绕怎么决策、怎么验收，每次只问我一个问题，把我脑子里那些没说出来的约束挖出来。' },
+      { id: 'p03', title: '拓展想象力、找创意', body: '我对这个领域了解得不够多，也缺乏描述的词汇。你读过的案例比我多，请你帮我拓展想象力，告诉我还有哪些我想不到的方案，教我对应的专业术语。' },
+      { id: 'p04', title: '制定可接续的执行计划', body: '先把整体的详细计划写一个 MD，可以在 MD 里分步骤，每做完一步就在 MD 里标记好。我这样要求，是因为我不希望你在断掉的时候丢掉上下文。' },
+      { id: 'p09', title: '你写生图词，我自己生图', body: '不要直接帮我画，请根据我描述的视觉风格、材质、光影和构图需求，写出一段高精度的英文生图提示词，方便我拿到专业生图工具里自己生成。' }
+    ],
+    1: [
+      { id: 'p06', title: '性能提升100倍', body: '假设当前实现存在严重性能瓶颈。请先定位真正的耗时大头与不必要的重复计算，给出可量化的优化方案并逐项验证提速效果。' },
+      { id: 'p07', title: '不破坏功能，删掉一半代码', body: '在不破坏任何现有核心功能与边界条件的前提下，审视当前模块中冗余的抽象、重复分支与无效状态，精简掉至少一半复杂度。' },
+      { id: 'p08', title: '从根本上修复 Bug', body: '不要用兜底补丁或忽略异常来掩盖现象。请追踪到根因，解释为什么会出现这个状态组合，给出最小且彻底的根因修复并补上回归测试。' },
+      { id: 'p11', title: '盘点、精简 AI 规则', body: '帮我盘点当前仓库的 AI 协作规则与指令文件，找出互相冲突、过时或重复的条目，合并精简为一套高信噪比的可执行规范。' }
+    ],
+    2: [
+      { id: 'p10', title: '用实测证据证明完工', body: '不要只口头说完成了。请运行实际构建、单元测试或端到端命令，把真实的终端输出与关键结果摘要贴出来作为完工证据。' },
+      { id: 'p14', title: '建立项目专属自动验收 Skill', body: '把这次验证过程中的检查项、命令与预期输出沉淀为一份项目专属的自动验收清单，方便后续每次迭代一键复测。' },
+      { id: 'p12', title: '用演示让我看懂系统', body: '请用一个最直观的交互演示或状态流转示例，带我走一遍这套系统的核心机制、边界条件和异常兜底逻辑。' }
+    ]
+  };
+
+  const BENEFITS = [
+    { name: 'Google Flow', badge: '每日 50 分 + 每月 1000 分', desc: '视频与创意分镜生成独立额度池', url: 'https://flow.google' },
+    { name: 'Gemini App', badge: '独立 Pro 算力池', desc: '优先启动本地桌面端，负责方案规划与任务 .md 输出', url: 'app://gemini' },
+    { name: 'Google Search AI Mode', badge: '每日约 100 张生图', desc: '轻量调研与快速配图，不消耗编码订阅', url: 'https://google.com/ai' },
+    { name: 'AI Studio', badge: '每日免费 API 配额', desc: '独立调试提示词与长上下文实验场', url: 'https://aistudio.google.com' },
+    { name: 'Google Stitch', badge: '独立界面生成池', desc: '快速生成高保真界面草图与组件灵感', url: 'https://stitch.withgoogle.com' },
+    { name: 'Gemini Notebook', badge: '5 倍资料与音频额度', desc: '多文档资料整理与深度问答', url: 'https://notebook.google.com' }
+  ];
+
+  const SAMPLE_SPECS = [
+    { name: 'TASK-quota-wakelock.md', repo: 'D:\\Projects\\H-Cue', git: true },
+    { name: 'TASK-parser-tests.md', repo: 'D:\\Projects\\H-Cue', git: true },
+    { name: 'TASK-shigang-filter.md', repo: 'D:\\Projects\\shigang-lite', git: true },
+    { name: 'TASK-readme-polish.md', repo: 'D:\\Projects\\H-Cue', git: true },
+    { name: 'notes-outside-git.md', repo: 'C:\\Users\\HDC\\Desktop', git: false }
+  ];
+
+  const SAMPLE_STUCK_REPOS = [
+    { name: 'H-Cue（上次对话中断）', repo: 'D:\\Projects\\H-Cue', git: true },
+    { name: 'shigang-lite（页面重构卡住）', repo: 'D:\\Projects\\shigang-lite', git: true },
+    { name: 'personal-ai-context（整理中断）', repo: 'C:\\Users\\Hedingchun\\personal-ai-context', git: true }
+  ];
+
+  let nextTaskId = 100;
+  let simTimerIds = [];
+  let hideTimer = null;
+  let toastTimer = null;
+
+  function createInitialState() {
+    return {
+      activeTab: 3,
+      panelVisible: true,
+      panelPinned: true,
+      modalOpen: false,
+      modalMode: 'new_spec', // 'new_spec' | 'resume'
+      modalProviderIdx: 0,
+      headerToast: null,
+      refilledAck: false,
+      providers: [
+        {
+          id: 'codex',
+          name: 'Codex',
+          fivePct: 18,
+          fiveResetText: '2h 12m 后回满',
+          weekPct: 72,
+          weekTimeLeftPct: 68,
+          weekResetText: '周四重置',
+          warmOn: true,
+          error: null,
+          refilled: false,
+          tasks: [
+            { id: 1, kind: 'resume', name: 'H-Cue（原位续跑）', repo: 'H-Cue', status: 'paused', resumeOptIn: true, branch: 'main', note: '回满+2m' },
+            { id: 2, kind: 'new_spec', name: 'TASK-unit-tests.md', repo: 'H-Cue', status: 'armed', resumeOptIn: false, branch: '', note: '顺延·副桌' }
+          ]
+        },
+        {
+          id: 'gemini',
+          name: 'Gemini',
+          fivePct: 0,
+          fiveResetText: '1h 05m 后回满',
+          weekPct: 54,
+          weekTimeLeftPct: 72,
+          weekResetText: '周日重置',
+          warmOn: true,
+          error: null,
+          refilled: false,
+          tasks: [
+            { id: 3, kind: 'resume', name: 'shigang-lite', repo: 'shigang-lite', status: 'paused', resumeOptIn: false, branch: 'hcue/1228-1120-ui', note: '已限流暂停' }
+          ]
+        },
+        {
+          id: 'claude',
+          name: 'Claude',
+          fivePct: 86,
+          fiveResetText: '4h 12m 后回满',
+          weekPct: 81,
+          weekTimeLeftPct: 72,
+          weekResetText: '周日重置',
+          warmOn: false,
+          error: null,
+          refilled: false,
+          tasks: []
+        }
+      ]
+    };
+  }
+
+  let state = createInitialState();
+
+  const $panel = document.getElementById('panel');
+  const $panelBody = document.getElementById('panelBody');
+  const $headerStatus = document.getElementById('headerStatus');
+  const $headerActionBtn = document.getElementById('headerActionBtn');
+  const $capsule = document.getElementById('capsule');
+  const $capsuleDot = document.getElementById('capsuleDot');
+  const $hudAnchor = document.getElementById('hudAnchor');
+  const $wakeLockPill = document.getElementById('wakeLockPill');
+  const $wakeLockText = document.getElementById('wakeLockText');
+  const $fileModal = document.getElementById('fileModal');
+  const $fdTitle = document.getElementById('fdTitle');
+  const $fdNote = document.getElementById('fdNote');
+  const $fdList = document.getElementById('fdList');
+  const $fdCustomInput = document.getElementById('fdCustomInput');
+  const $fdModeNew = document.getElementById('fdModeNew');
+  const $fdModeResume = document.getElementById('fdModeResume');
+  const $btnPinPanel = document.getElementById('btnPinPanel');
+
+  function clearSimTimers() {
+    simTimerIds.forEach(id => clearTimeout(id));
+    simTimerIds = [];
+  }
+
+  function showToast(text, kind) {
+    state.headerToast = { text, kind: kind || 'ok' };
+    clearTimeout(toastTimer);
+    renderHeader();
+    toastTimer = setTimeout(() => {
+      state.headerToast = null;
+      renderHeader();
+    }, 2800);
+  }
+
+  function hasActiveWakeLock() {
+    return state.providers.some(p =>
+      p.tasks.some(t => t.status === 'armed' || t.status === 'running' || (t.status === 'paused' && t.resumeOptIn))
+    );
+  }
+
+  function hasRunningTask() {
+    return state.providers.some(p => p.tasks.some(t => t.status === 'running'));
+  }
+
+  function hasTaskFailed() {
+    return state.providers.some(p => p.tasks.some(t => t.status === 'failed'));
+  }
+
+  function hasTaskDone() {
+    return state.providers.some(p => p.tasks.some(t => t.status === 'done'));
+  }
+
+  function computeCapsuleState() {
+    const providerErr = state.providers.some(p => p.warmOn && p.error);
+    if (providerErr || hasTaskFailed()) return { key: 'error', color: '#FF7C82', pulse: false };
+    if (hasActiveWakeLock()) return { key: 'task_active', color: '#8B9CFF', pulse: hasRunningTask() };
+    const low = state.providers.some(p => !p.error && (p.fivePct <= 15 || p.weekPct <= 15));
+    if (low) return { key: 'low', color: '#F2B866', pulse: false };
+    if ((!state.refilledAck && state.providers.some(p => p.refilled)) || hasTaskDone()) {
+      return { key: 'refilled', color: '#65CCE6', pulse: false };
+    }
+    if (state.providers.some(p => p.warmOn)) return { key: 'connected', color: '#68DFA0', pulse: false };
+    return { key: 'off', color: '#ADB6C5', pulse: false };
+  }
+
+  function computeRouterAdvice() {
+    const active = state.providers.filter(p => !p.error);
+    const usable = active.filter(p => p.fivePct > 15 && p.weekPct > 15);
+    if (usable.length === 0) return { level: 'danger', text: '编码池均吃紧 · 建议切至独立权益池' };
+    const fastList = active.filter(p => (p.weekTimeLeftPct - p.weekPct) >= 15);
+    const lowList = active.filter(p => p.fivePct <= 15 || p.weekPct <= 15);
+    const best = [...usable].sort((a, b) => (b.fivePct - a.fivePct) || (b.weekPct - a.weekPct))[0];
+    if (lowList.length > 0) {
+      const w = lowList[0];
+      if (best.id !== w.id) return { level: 'warn', text: `${w.name} 偏低 · 建议切 ${best.name} · 生图走权益` };
+      return { level: 'warn', text: `${w.name} 偏低 · 非编码任务建议走独立权益池` };
+    }
+    if (fastList.length > 0) {
+      const w = fastList[0];
+      if (best.id !== w.id) return { level: 'warn', text: `${w.name} 偏快 · 建议切 ${best.name} · 生图走权益` };
+    }
+    if (active.length === 3 && active.every(p => p.fivePct > 50 && p.weekPct > 50)) {
+      return { level: 'ok', text: '三家额度充裕 · 优先用已预热池' };
+    }
+    return { level: 'ok', text: `推荐优先用 ${best.name} · 生图调研走权益` };
+  }
+
+  function providerDotColor(p) {
+    if (!p.warmOn) return '#ADB6C5';
+    if (p.error) return '#FF7C82';
+    if (p.fivePct <= 15 || p.weekPct <= 15) return '#F2B866';
+    if (p.refilled) return '#65CCE6';
+    return '#68DFA0';
+  }
+
+  function renderHeader() {
+    if (state.headerToast) {
+      $headerStatus.textContent = state.headerToast.text;
+      $headerStatus.className = 'header-status ' + (state.headerToast.kind === 'err' ? 'err' : 'ok');
+    } else if (state.activeTab === 3) {
+      $headerStatus.textContent = '刚刚更新';
+      $headerStatus.className = 'header-status';
+    } else {
+      $headerStatus.textContent = '';
+      $headerStatus.className = 'header-status';
+    }
+
+    if (state.activeTab <= 2) {
+      $headerActionBtn.textContent = '同步';
+      $headerActionBtn.classList.remove('invisible');
+    } else if (state.activeTab === 3) {
+      $headerActionBtn.textContent = '刷新';
+      $headerActionBtn.classList.remove('invisible');
+    } else {
+      $headerActionBtn.classList.add('invisible');
+    }
+  }
+
+  function renderCapsuleAndWakeLock() {
+    const cap = computeCapsuleState();
+    $capsuleDot.style.background = cap.color;
+    $capsuleDot.classList.toggle('pulse', cap.pulse);
+
+    const wlOn = hasActiveWakeLock();
+    $wakeLockPill.classList.toggle('on', wlOn);
+    $wakeLockText.textContent = wlOn
+      ? (hasRunningTask() ? 'Wake Lock：执行中防休眠（熄屏不睡）' : 'Wake Lock：待发防休眠已生效')
+      : 'Wake Lock：已释放（跟随系统休眠）';
+  }
+
+  function renderTabs() {
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.classList.toggle('active', Number(btn.dataset.tab) === state.activeTab);
+    });
+  }
+
+  function escapeHtml(str) {
+    return String(str).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function renderBody() {
+    if (state.activeTab <= 2) {
+      const list = PROMPTS[state.activeTab] || [];
+      $panelBody.innerHTML = `<div class="prompt-list">${
+        list.map(p => `
+          <div class="prompt-card" data-prompt-id="${p.id}">
+            <div class="prompt-name">${escapeHtml(p.title)}</div>
+            <div class="prompt-preview">${escapeHtml(p.body)}</div>
+          </div>
+        `).join('')
+      }</div>`;
+      return;
+    }
+
+    if (state.activeTab === 4) {
+      $panelBody.innerHTML = `<div class="benefit-list">${
+        BENEFITS.map((b, i) => `
+          <div class="benefit-row" data-benefit-idx="${i}">
+            <div class="benefit-top">
+              <span class="benefit-name">${escapeHtml(b.name)}</span>
+              <span class="benefit-badge">${escapeHtml(b.badge)}</span>
+            </div>
+            <div class="benefit-desc">${escapeHtml(b.desc)}</div>
+          </div>
+        `).join('')
+      }</div>`;
+      return;
+    }
+
+    const advice = computeRouterAdvice();
+    const cardsHtml = state.providers.map((p, pIdx) => {
+      const isFast = (p.weekTimeLeftPct - p.weekPct) >= 15;
+      const fiveFillClass = p.refilled ? 'green' : (p.fivePct <= 15 ? 'amber' : '');
+      const weekFillClass = (p.weekPct <= 15 || isFast) ? 'amber' : '';
+      const dotColor = providerDotColor(p);
+
+      let bodyHtml = '';
+      if (p.error) {
+        bodyHtml = `<div class="error-hint">暂未获取到额度，恢复连接后自动更新</div>`;
+      } else {
+        bodyHtml = `
+          <div class="quota-row">
+            <div class="quota-label">5 小时</div>
+            <div class="bar-track"><div class="bar-fill ${fiveFillClass}" style="width:${p.fivePct}%"></div></div>
+            <div class="quota-meta">剩 ${p.fivePct}% · ${escapeHtml(p.fiveResetText)}</div>
+          </div>
+          <div class="quota-row">
+            <div class="quota-label">本周</div>
+            <div class="bar-track">
+              <div class="bar-fill ${weekFillClass}" style="width:${p.weekPct}%"></div>
+              <div class="week-tick" style="left:${p.weekTimeLeftPct}%"></div>
+            </div>
+            <div class="quota-meta">剩 ${p.weekPct}% · ${escapeHtml(p.weekResetText)}${isFast ? '<span class="pace-fast"> · 偏快</span>' : ''}</div>
+          </div>
+        `;
+      }
+
+      let tasksHtml = '';
+      if (p.tasks.length > 0) {
+        tasksHtml = `<div class="task-slots">${
+          p.tasks.map((t, tIdx) => {
+            const kindLabel = t.kind === 'resume' ? '续跑' : '新任务';
+            const kindClass = t.kind === 'resume' ? 'resume' : 'newspec';
+            let subText = t.note || '';
+            let controlsHtml = '';
+            let rowStatusClass = t.status;
+            let dotClass = t.status;
+
+            if (t.status === 'armed') {
+              subText = t.note || (tIdx === 0 ? '回满+2m' : '顺延·副桌');
+              controlsHtml = `<button class="mini-link" data-action="cancel-task" data-p="${pIdx}" data-t="${t.id}" type="button">取消</button>`;
+            } else if (t.status === 'running') {
+              subText = t.kind === 'resume' ? '原位续跑中' : '副桌执行中';
+              controlsHtml = `<button class="mini-link" data-action="stop-task" data-p="${pIdx}" data-t="${t.id}" type="button">中止</button>`;
+            } else if (t.status === 'paused') {
+              subText = t.resumeOptIn ? '回满+2m' : '已限流暂停';
+              if (t.resumeOptIn) {
+                rowStatusClass = 'armed';
+                dotClass = 'armed';
+              }
+              controlsHtml = `
+                <button class="resume-switch ${t.resumeOptIn ? 'on' : ''}" data-action="toggle-resume" data-p="${pIdx}" data-t="${t.id}" type="button">
+                  <span class="sw-dot"></span>${t.resumeOptIn ? '续跑开' : '续跑关'}
+                </button>
+                <button class="mini-link" data-action="cancel-task" data-p="${pIdx}" data-t="${t.id}" type="button">×</button>
+              `;
+            } else if (t.status === 'done') {
+              subText = t.kind === 'resume' ? '已续跑完成' : (t.branch || '已完成');
+              controlsHtml = `<button class="mini-link" data-action="cancel-task" data-p="${pIdx}" data-t="${t.id}" type="button">清除</button>`;
+            } else if (t.status === 'failed') {
+              subText = t.note || '执行失败';
+              controlsHtml = `<button class="mini-link" data-action="cancel-task" data-p="${pIdx}" data-t="${t.id}" type="button">清除</button>`;
+            }
+
+            return `
+              <div class="task-row ${rowStatusClass}" data-row-action="${t.status === 'done' && t.branch ? 'copy-branch' : ''}" data-branch="${escapeHtml(t.branch || '')}">
+                <div class="task-left">
+                  <span class="task-dot ${dotClass}"></span>
+                  <span class="task-idx">#${tIdx + 1}</span>
+                  <span class="kind-pill ${kindClass}">${kindLabel}</span>
+                  <span class="task-name" title="${escapeHtml(t.name)}">${escapeHtml(t.name)}</span>
+                  <span class="task-sub">· ${escapeHtml(subText)}</span>
+                </div>
+                <div class="task-controls">${controlsHtml}</div>
+              </div>
+            `;
+          }).join('')
+        }</div>`;
+      }
+
+      return `
+        <div class="provider-card">
+          <div class="provider-head">
+            <div class="provider-title-wrap">
+              <span class="provider-name">${escapeHtml(p.name)}</span>
+              ${p.error ? `<span class="provider-tag err">${escapeHtml(p.error)}</span>` : ''}
+              ${!p.error && p.refilled ? `<span class="provider-tag">刚回血</span>` : ''}
+            </div>
+            <div class="provider-actions">
+              <button class="arm-btn" data-action="open-arm" data-p="${pIdx}" type="button">+ 预约</button>
+              <button class="warm-btn ${p.warmOn ? 'on' : ''}" data-action="toggle-warm" data-p="${pIdx}" type="button">
+                <span class="warm-dot" style="background:${dotColor}"></span>
+                ${p.warmOn ? '预热开' : '预热关'}
+              </button>
+            </div>
+          </div>
+          ${bodyHtml}
+          ${tasksHtml}
+        </div>
+      `;
+    }).join('');
+
+    $panelBody.innerHTML = `
+      <div class="quota-body">
+        <div class="router-bar ${advice.level === 'warn' ? 'warn' : advice.level === 'danger' ? 'danger' : ''}">
+          <span class="r-dot"></span>
+          <span class="router-text">${escapeHtml(advice.text)}</span>
+        </div>
+        ${cardsHtml}
+      </div>
+    `;
+  }
+
+  function renderAll() {
+    $panel.classList.toggle('hidden', !state.panelVisible);
+    renderHeader();
+    renderBody();
+    renderTabs();
+    renderCapsuleAndWakeLock();
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+    } else {
+      fallbackCopy(text);
+    }
+  }
+  function fallbackCopy(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (e) {}
+    document.body.removeChild(ta);
+  }
+
+  function renderModalContent() {
+    const p = state.providers[state.modalProviderIdx];
+    $fdTitle.textContent = `挂载至 ${p.name} 槽位 #${p.tasks.length + 1}`;
+    $fdModeNew.classList.toggle('active', state.modalMode === 'new_spec');
+    $fdModeResume.classList.toggle('active', state.modalMode === 'resume');
+
+    if (state.modalMode === 'new_spec') {
+      $fdNote.textContent = '选中 Gemini App 写好的 .md 任务文档，回满 + 2 分钟后自动拉出「临时副桌」隔离执行，不碰你主目录里的未保存改动。';
+      $fdCustomInput.placeholder = '或输入自定义任务文件名，如 TASK-perf.md';
+      $fdList.innerHTML = SAMPLE_SPECS.map((s, idx) => `
+        <div class="fd-item" data-modal-idx="${idx}">
+          <div class="fd-item-main">
+            <div class="fd-item-name">${escapeHtml(s.name)}</div>
+            <div class="fd-item-path">${escapeHtml(s.repo)}\\${escapeHtml(s.name)}</div>
+          </div>
+          <span class="fd-item-tag ${s.git ? '' : 'nogit'}">${s.git ? '临时副桌隔离' : '非 Git'}</span>
+        </div>
+      `).join('');
+    } else {
+      $fdNote.textContent = '选择白天跑一半被限流卡住的项目目录，回满 + 2 分钟后在原现场继续上次会话收尾（可随时开关控制）。';
+      $fdCustomInput.placeholder = '或输入项目名，如 my-rust-app';
+      $fdList.innerHTML = SAMPLE_STUCK_REPOS.map((s, idx) => `
+        <div class="fd-item" data-modal-idx="${idx}">
+          <div class="fd-item-main">
+            <div class="fd-item-name">${escapeHtml(s.name)}</div>
+            <div class="fd-item-path">${escapeHtml(s.repo)}</div>
+          </div>
+          <span class="fd-item-tag resume-tag">原位续跑</span>
+        </div>
+      `).join('');
+    }
+  }
+
+  function openArmModal(pIdx) {
+    const p = state.providers[pIdx];
+    if (p.fivePct >= 100) {
+      showToast(`${p.name} 当前已满血，消耗后可预约`, 'err');
+      return;
+    }
+    state.modalOpen = true;
+    state.modalProviderIdx = pIdx;
+    state.modalMode = 'new_spec';
+    $fdCustomInput.value = '';
+    renderModalContent();
+    $fileModal.classList.add('open');
+  }
+
+  function closeArmModal() {
+    state.modalOpen = false;
+    $fileModal.classList.remove('open');
+  }
+
+  function mountTask(pIdx, kind, name, repo, isGit) {
+    const p = state.providers[pIdx];
+    if (!isGit) {
+      showToast('请选择 Git 仓库内的路径', 'err');
+      return;
+    }
+    if (p.tasks.some(t => t.name === name && (t.status === 'armed' || t.status === 'running' || t.status === 'paused'))) {
+      showToast('该任务已在待发列表中', 'err');
+      return;
+    }
+    const activeCount = p.tasks.filter(t => t.status === 'armed' || t.status === 'running' || t.status === 'paused').length;
+    if (kind === 'resume') {
+      p.tasks.push({
+        id: ++nextTaskId,
+        kind: 'resume',
+        name: name,
+        repo: repo,
+        status: 'paused',
+        resumeOptIn: true,
+        branch: 'main',
+        note: activeCount === 0 ? '回满+2m' : '顺延续跑'
+      });
+    } else {
+      p.tasks.push({
+        id: ++nextTaskId,
+        kind: 'new_spec',
+        name: name,
+        repo: repo,
+        status: 'armed',
+        resumeOptIn: false,
+        branch: '',
+        note: activeCount === 0 ? '回满+2m' : '顺延·副桌'
+      });
+    }
+    closeArmModal();
+    renderAll();
+    showToast(`已挂载至 ${p.name}（共 ${p.tasks.length} 个槽位）`, 'ok');
+  }
+
+  function simulateResetAndRun(withDirtyMainNotice) {
+    clearSimTimers();
+    state.activeTab = 3;
+    state.panelVisible = true;
+
+    let launchedAny = false;
+    state.providers.forEach((p) => {
+      const queue = p.tasks.filter(t => t.status === 'armed' || (t.status === 'paused' && t.resumeOptIn));
+      if (queue.length === 0) return;
+
+      launchedAny = true;
+      p.fivePct = 100;
+      p.fiveResetText = '已满血';
+      p.refilled = false;
+
+      let delay = 450;
+      queue.forEach((task, idx) => {
+        const startId = setTimeout(() => {
+          task.status = 'running';
+          p.fivePct = Math.max(20, p.fivePct - 14);
+          p.fiveResetText = '4h 58m 后回满';
+          renderAll();
+          const modeDesc = task.kind === 'resume' ? '原位续跑' : '拉起临时副桌执行';
+          showToast(`${p.name} #${idx + 1} ${modeDesc}：${task.name}`, 'ok');
+        }, delay);
+        simTimerIds.push(startId);
+
+        const doneId = setTimeout(() => {
+          if (task.status !== 'running') return;
+          task.status = 'done';
+          if (task.kind === 'new_spec') {
+            const slug = task.name.replace(/^TASK-/i, '').replace(/\.md$/i, '').slice(0, 10);
+            task.branch = `hcue/1229-030${idx + 2}-${slug}`;
+            task.note = task.branch;
+            showToast(`${p.name} #${idx + 1} 完工，已存分支并收起副桌`, 'ok');
+          } else {
+            task.note = '已续跑完成';
+            showToast(`${p.name} #${idx + 1} 卡住任务已续跑完成`, 'ok');
+          }
+          renderAll();
+        }, delay + 1900);
+        simTimerIds.push(doneId);
+
+        delay += 2350;
+      });
+    });
+
+    if (!launchedAny) {
+      showToast('当前没有已上膛或开启续跑的任务', 'err');
+    } else if (withDirtyMainNotice) {
+      showToast('主目录有未保存改动 → 新任务走临时副桌，照常发射', 'ok');
+    } else {
+      showToast('额度回满 +2m，跳过预热按序串行发射', 'ok');
+    }
+    renderAll();
+  }
+
+  function simulateRateLimit() {
+    clearSimTimers();
+    state.activeTab = 3;
+    state.panelVisible = true;
+    const codex = state.providers[0];
+    let target = codex.tasks.find(t => t.status === 'running' || t.status === 'armed');
+    if (!target) {
+      target = { id: ++nextTaskId, kind: 'new_spec', name: 'TASK-nightly-audit.md', repo: 'H-Cue', status: 'paused', resumeOptIn: false, branch: '', note: '已限流暂停' };
+      codex.tasks.unshift(target);
+    }
+    target.status = 'paused';
+    target.resumeOptIn = false;
+    target.note = '已限流暂停';
+    codex.fivePct = 0;
+    codex.fiveResetText = '3h 40m 后回满';
+    renderAll();
+    showToast('Codex 触发限流已保留现场暂停，续跑默认关闭', 'err');
+  }
+
+  $panelBody.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action]');
+    if (btn) {
+      e.stopPropagation();
+      const action = btn.dataset.action;
+      const pIdx = Number(btn.dataset.p);
+      const tId = Number(btn.dataset.t);
+      const p = state.providers[pIdx];
+
+      if (action === 'open-arm') {
+        openArmModal(pIdx);
+      } else if (action === 'toggle-warm') {
+        p.warmOn = !p.warmOn;
+        renderAll();
+        showToast(`${p.name} 自动预热已${p.warmOn ? '开启' : '关闭'}`, 'ok');
+      } else if (action === 'cancel-task') {
+        p.tasks = p.tasks.filter(t => t.id !== tId);
+        const firstReady = p.tasks.find(t => t.status === 'armed' || (t.status === 'paused' && t.resumeOptIn));
+        if (firstReady) firstReady.note = '回满+2m';
+        renderAll();
+        showToast('已移出任务槽位', 'ok');
+      } else if (action === 'stop-task') {
+        const task = p.tasks.find(t => t.id === tId);
+        if (task) {
+          task.status = 'failed';
+          task.note = '已手动中止';
+        }
+        renderAll();
+        showToast('已中止当前执行', 'err');
+      } else if (action === 'toggle-resume') {
+        const task = p.tasks.find(t => t.id === tId);
+        if (task) {
+          task.resumeOptIn = !task.resumeOptIn;
+          renderAll();
+          showToast(task.resumeOptIn ? '已开启回满+2m 原位续跑' : '已关闭自动续跑', 'ok');
+        }
+      }
+      return;
+    }
+
+    const doneRow = e.target.closest('[data-row-action="copy-branch"]');
+    if (doneRow) {
+      const branch = doneRow.dataset.branch;
+      if (branch) {
+        copyText(branch);
+        showToast(`已复制分支：${branch}`, 'ok');
+      }
+      return;
+    }
+
+    const promptCard = e.target.closest('.prompt-card');
+    if (promptCard) {
+      const pid = promptCard.dataset.promptId;
+      const item = (PROMPTS[state.activeTab] || []).find(x => x.id === pid);
+      if (item) {
+        copyText(item.body);
+        showToast(e.shiftKey ? '已拼装并复制' : '已复制', 'ok');
+        if (!state.panelPinned) setTimeout(() => { state.panelVisible = false; renderAll(); }, 320);
+      }
+      return;
+    }
+
+    const benefitRow = e.target.closest('.benefit-row');
+    if (benefitRow) {
+      const b = BENEFITS[Number(benefitRow.dataset.benefitIdx)];
+      if (b) {
+        showToast(`正在打开 ${b.name}`, 'ok');
+        if (!state.panelPinned) setTimeout(() => { state.panelVisible = false; renderAll(); }, 320);
+      }
+    }
+  });
+
+  document.getElementById('panelFooter').addEventListener('mouseover', (e) => {
+    const btn = e.target.closest('.tab-btn');
+    if (!btn) return;
+    const idx = Number(btn.dataset.tab);
+    if (idx !== state.activeTab) {
+      state.activeTab = idx;
+      if (idx === 3) state.refilledAck = true;
+      renderAll();
+    }
+  });
+  document.getElementById('panelFooter').addEventListener('click', (e) => {
+    const btn = e.target.closest('.tab-btn');
+    if (!btn) return;
+    state.activeTab = Number(btn.dataset.tab);
+    if (state.activeTab === 3) state.refilledAck = true;
+    renderAll();
+  });
+
+  $headerActionBtn.addEventListener('click', () => {
+    if (state.activeTab <= 2) showToast('同步完成', 'ok');
+    else if (state.activeTab === 3) showToast('已刷新三池额度', 'ok');
+  });
+
+  function openPanel() {
+    clearTimeout(hideTimer);
+    if (!state.panelVisible) {
+      state.panelVisible = true;
+      renderAll();
+    }
+  }
+  function scheduleHidePanel() {
+    if (state.panelPinned || state.modalOpen) return;
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => {
+      state.panelVisible = false;
+      renderAll();
+    }, 350);
+  }
+  $capsule.addEventListener('mouseenter', openPanel);
+  $panel.addEventListener('mouseenter', openPanel);
+  $capsule.addEventListener('mouseleave', scheduleHidePanel);
+  $panel.addEventListener('mouseleave', scheduleHidePanel);
+
+  let dragging = false, dragStartX = 0, offsetX = 0, moved = false;
+  $capsule.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    dragging = true;
+    moved = false;
+    dragStartX = e.clientX - offsetX;
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    const next = Math.max(-220, Math.min(220, e.clientX - dragStartX));
+    if (Math.abs(next - offsetX) > 5) {
+      moved = true;
+      offsetX = next;
+      $capsule.style.transform = `translateX(${offsetX}px)`;
+      $hudAnchor.style.transform = `translateX(${offsetX}px)`;
+    }
+  });
+  window.addEventListener('mouseup', () => {
+    if (dragging && !moved) openPanel();
+    dragging = false;
+  });
+
+  $fdModeNew.addEventListener('click', () => {
+    state.modalMode = 'new_spec';
+    $fdCustomInput.value = '';
+    renderModalContent();
+  });
+  $fdModeResume.addEventListener('click', () => {
+    state.modalMode = 'resume';
+    $fdCustomInput.value = '';
+    renderModalContent();
+  });
+  document.getElementById('fdClose').addEventListener('click', closeArmModal);
+  $fileModal.addEventListener('click', (e) => { if (e.target === $fileModal) closeArmModal(); });
+  $fdList.addEventListener('click', (e) => {
+    const item = e.target.closest('.fd-item');
+    if (!item) return;
+    const idx = Number(item.dataset.modalIdx);
+    if (state.modalMode === 'new_spec') {
+      const s = SAMPLE_SPECS[idx];
+      mountTask(state.modalProviderIdx, 'new_spec', s.name, s.repo.split('\\').pop(), s.git);
+    } else {
+      const r = SAMPLE_STUCK_REPOS[idx];
+      mountTask(state.modalProviderIdx, 'resume', r.name, r.repo.split('\\').pop(), r.git);
+    }
+  });
+  document.getElementById('fdCustomAdd').addEventListener('click', () => {
+    const raw = $fdCustomInput.value.trim();
+    if (!raw) return;
+    if (state.modalMode === 'new_spec') {
+      const name = raw.endsWith('.md') ? raw : raw + '.md';
+      mountTask(state.modalProviderIdx, 'new_spec', name, 'H-Cue', true);
+    } else {
+      mountTask(state.modalProviderIdx, 'resume', `${raw}（原位续跑）`, raw, true);
+    }
+  });
+  $fdCustomInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') document.getElementById('fdCustomAdd').click();
+  });
+
+  $btnPinPanel.addEventListener('click', () => {
+    state.panelPinned = !state.panelPinned;
+    $btnPinPanel.classList.toggle('active-toggle', state.panelPinned);
+    $btnPinPanel.textContent = state.panelPinned ? '面板：已锁定展开' : '面板：悬停展开模式';
+    if (state.panelPinned) { state.panelVisible = true; renderAll(); }
+  });
+  document.getElementById('btnSimReset').addEventListener('click', () => simulateResetAndRun(false));
+  document.getElementById('btnSimLimit').addEventListener('click', simulateRateLimit);
+  document.getElementById('btnSimDirty').addEventListener('click', () => simulateResetAndRun(true));
+  document.getElementById('btnResetDemo').addEventListener('click', () => {
+    clearSimTimers();
+    const pinned = state.panelPinned;
+    state = createInitialState();
+    state.panelPinned = pinned;
+    renderAll();
+    showToast('演示场景已重置', 'ok');
+  });
+
+  renderAll();
+})();
+</script>
+</body>
+</html>
