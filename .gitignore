@@ -21,3 +21,6 @@
 /quota-snapshot.json
 /PROJECT_STATE.md
 /gemini/
+/tasks-state.json
+/task-logs/
+/prewarm-agy-work/

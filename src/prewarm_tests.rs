@@ -1,4 +1,13 @@
 use super::*;
+#[test] fn full_without_countdown_is_readable_but_not_schedulable(){
+ let sample=r#"{"rateLimits":{"limitId":"codex","planType":"plus","primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":null},"secondary":{"usedPercent":17,"windowDurationMins":10080,"resetsAt":2000}}}"#;
+ let q=parse_quota(sample).unwrap();
+ assert_eq!(q.five.reset,0);
+ let view=Outcome{due:0,sent:false,used:0.,week:q.week.used,reset:q.five.reset,week_reset:q.week.reset,receipt:None,early_reset:false}.to_provider_quota();
+ assert_eq!(view.five_reset,None);
+ assert!(crate::task::trigger(Some(view),1000).unwrap_err().contains("已满"));
+ assert!(parse_quota(&sample.replace("Percent\":0","Percent\":1")).is_err());
+}
 #[test] fn official_primary_and_secondary_are_classified(){
  let q=parse_quota(r#"{"rateLimits":{"limitId":"codex","planType":"plus","primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":1000},"secondary":{"usedPercent":47,"windowDurationMins":10080,"resetsAt":2000}}}"#).unwrap();
  assert_eq!(q.five.used,100.0);assert_eq!(q.week.used,47.0);

@@ -1,3 +1,4 @@
+use promptbox_rust::task::{Pools, Status, Task};
 use std::{collections::HashMap, ptr::null_mut, slice};
 #[cfg(feature = "diagnostics")]
 use std::{fs::File, path::Path};
@@ -62,6 +63,10 @@ pub enum Hit {
     Card(usize),
     Benefit(usize),
     WarmToggle(usize),
+    Arm(usize),
+    Pick(usize, bool),
+    TaskAction(usize, usize, bool),
+    CopyBranch(usize, usize),
     Action,
 }
 
@@ -79,8 +84,36 @@ pub fn panel_height(tab: usize, display_len: usize, benefits_len: usize) -> i32 
     }
 }
 
-pub fn hit(x: i32, y: i32, tab: usize, display: &[usize], benefits_len: usize) -> Hit {
-    let h = panel_height(tab, display.len(), benefits_len);
+
+const ARM_X: i32 = WARM_BTN_X - 58;
+const SLOT: i32 = 24;
+const MAX_BODY: i32 = 530;
+fn content(pools: &Pools) -> i32 {
+    QUOTA_BODY_H + SLOT * pools.iter().map(|p|p.len() as i32).sum::<i32>()
+}
+pub fn max_scroll(pools: &Pools) -> usize { (content(pools) - MAX_BODY).max(0) as usize }
+fn extra(tab: usize, pools: &Pools) -> i32 {
+    if tab == TAB_QUOTA { content(pools).min(MAX_BODY) - QUOTA_BODY_H } else { 0 }
+}
+fn card_y(i: usize, pools: &Pools, scroll: usize) -> i32 {
+    10 + QUOTA_ROUTER_H + QUOTA_CARD_H * i as i32 +
+        SLOT * pools[..i].iter().map(|p|p.len() as i32).sum::<i32>() - scroll as i32
+}
+fn menu_y(i: usize, pools: &Pools, scroll: usize) -> i32 {
+    let y = card_y(i, pools, scroll);
+    if y + 116 <= content(pools).min(MAX_BODY) { y + 40 } else { y - 66 }
+}
+#[cfg(test)]
+fn hit(x:i32,y:i32,tab:usize,display:&[usize],benefits_len:usize)->Hit {
+    panel_hit(x,y,tab,display,benefits_len,&Pools::default(),0,None)
+}
+pub fn panel_hit(x: i32, y: i32, tab: usize, display: &[usize], benefits_len: usize,
+                 pools: &Pools, scroll: usize, menu: Option<usize>) -> Hit {
+    let h = panel_height(tab, display.len(), benefits_len) + extra(tab,pools);
+    if let Some(i)=menu {
+        let dy=y-HEADER-menu_y(i,pools,scroll);
+        return if (192..414).contains(&x) && (4..68).contains(&dy) {Hit::Pick(i,dy<36)} else {Hit::None}
+    }
     let footer = h - FOOTER;
     if x >= ACTION_X && x < ACTION_X + ACTION_W && y >= ACTION_Y && y < ACTION_Y + ACTION_H {
         return Hit::Action;
@@ -94,10 +127,19 @@ pub fn hit(x: i32, y: i32, tab: usize, display: &[usize], benefits_len: usize) -
     }
     if y >= HEADER && y < footer {
         if tab == TAB_QUOTA {
-            let list_top = HEADER + 10 + QUOTA_ROUTER_H;
             for i in 0..3 {
-                let card_y = list_top + (i as i32) * QUOTA_CARD_H;
+                let card_y = HEADER + card_y(i,pools,scroll);
                 let btn_y = card_y + 10;
+                if (ARM_X..ARM_X+52).contains(&x) && (btn_y..btn_y+28).contains(&y) { return Hit::Arm(i); }
+                let dy=y-card_y-QUOTA_CARD_H;
+                if dy>=0 && (22..414).contains(&x) {
+                    let row=(dy/SLOT) as usize;
+                    if let Some(t)=pools[i].get(row) {
+                        if t.status==Status::Paused && (322..388).contains(&x) {return Hit::TaskAction(i,row,true)}
+                        if x>=if t.status==Status::Paused {388} else {370} {return Hit::TaskAction(i,row,false)}
+                        if t.status==Status::Done && !t.branch.is_empty() {return Hit::CopyBranch(i,row)}
+                    }
+                }
                 if x >= WARM_BTN_X && x < WARM_BTN_X + WARM_BTN_W && y >= btn_y && y < btn_y + WARM_BTN_H {
                     return Hit::WarmToggle(i);
                 }
@@ -341,14 +383,25 @@ impl Drop for Surface {
     }
 }
 
+#[cfg(any(test,feature="diagnostics"))]
 pub unsafe fn capsule(hover: bool, state: CapsuleState) -> Result<Surface, String> {
+    capsule_frame(hover,state,None)
+}
+
+pub unsafe fn capsule_frame(hover: bool, state: CapsuleState, elapsed: Option<u128>) -> Result<Surface, String> {
     let mut s = Surface::new(CAP_W, CAP_H)?;
     s.round(0, 0, CAP_W, CAP_H, 15.0, if hover { 0x5b7595 } else { 0x465d7b });
     let label = "AI工具箱";
     let text_w = s.measure(label, 13, true).clamp(1, CAP_W - 28);
     let group_w = 7 + 5 + text_w;
     let x = (CAP_W - group_w) / 2;
-    s.round(x, 11, 7, 7, 3.5, state.color());
+    let mut color=state.color();
+    if let (CapsuleState::TaskActive,Some(ms))=(state,elapsed) {
+        let phase=(ms%1200) as f32 * std::f32::consts::TAU / 1200.;
+        let alpha=((0.65+0.35*phase.cos())*255.).round() as u8;
+        color=Surface::over(if hover {0xff5b7595} else {0xff465d7b},color,alpha) & 0xffffff;
+    }
+    s.round(x, 11, 7, 7, 3.5, color);
     s.text(label, x + 12, 4, text_w + 2, 22, 13, true, TEXT, false);
     Ok(s)
 }
@@ -362,6 +415,8 @@ pub struct PanelData<'a> {
     pub busy: bool,
     pub status: &'a str,
     pub status_accent: bool,
+    pub pools: &'a Pools,
+    pub menu: Option<usize>,
     pub quota: &'a QuotaSnapshot,
     pub warm_enabled: [bool; 3],
     pub refilled_ack: bool,
@@ -370,30 +425,34 @@ pub struct PanelData<'a> {
 
 unsafe fn draw_quota_body(
     s: &mut Surface,
-    snap: &QuotaSnapshot,
-    warm_enabled: [bool; 3],
-    hover: Hit,
-    refilled_ack: bool,
-    now: u64,
+    data: &PanelData<'_>,
     weekday_fn: fn(u64) -> String,
 ) {
+    let (snap,warm_enabled,hover,refilled_ack,now)=(data.quota,data.warm_enabled,data.hover,data.refilled_ack,data.now);
+    let scroll=data.scroll.min(max_scroll(data.pools));
     let route = quota::compute_smart_router(&snap.providers, now);
     let (bg, border, fg, dot) = match route.level {
         RouterLevel::Ok => (0x2b3841, 0x345562, 0xdcf4fb, CYAN),
         RouterLevel::Warn => (0x393635, 0x68563f, 0xfae3be, AMBER),
         RouterLevel::Danger => (0x3c3138, 0x6e4449, 0xffd6d8, RED),
     };
-    let strip_y = HEADER + 8;
+    let strip_y = 8 - scroll as i32;
     s.round(14, strip_y, W - 28, 28, 7.0, border);
     s.round(15, strip_y + 1, W - 30, 26, 6.0, bg);
     s.round(25, strip_y + 11, 6, 6, 3.0, dot);
     s.text(&route.text, 37, strip_y, W - 62, 28, 12, false, fg, false);
 
-    let list_top = HEADER + 10 + QUOTA_ROUTER_H;
     for i in 0..3 {
         let p: &ProviderSnapshot = &snap.providers[i];
         let id = ProviderId::ALL[i];
-        let y = list_top + (i as i32) * QUOTA_CARD_H;
+        let y=card_y(i,data.pools,scroll);
+        let mut waiting=false;
+        for (row,t) in data.pools[i].iter().enumerate(){
+            let top=y+QUOTA_CARD_H+row as i32*SLOT;
+            if top+SLOT>0 && top<s.h {draw_task(s,t,top,i,row,waiting,hover);}
+            waiting |= t.pending();
+        }
+        if y>=s.h || y+QUOTA_CARD_H<=0 {continue}
         if i > 0 {
             s.round(22, y, W - 44, 1, 0.0, LINE);
         }
@@ -418,6 +477,9 @@ unsafe fn draw_quota_body(
             BTN_IDLE
         };
         let btn_y = y + 10;
+        let over=hover==Hit::Arm(i) || data.menu==Some(i);
+        s.round(ARM_X,btn_y,52,28,7.,if over{HOVER}else{BTN_IDLE});
+        s.text("+ 预约",ARM_X,btn_y,52,28,12,false,if over{TEXT}else{MUTED},true);
         s.round(WARM_BTN_X, btn_y, WARM_BTN_W, WARM_BTN_H, 7.0, btn_bg);
         let mut dot_p = p.clone();
         if refilled_ack { dot_p.refilled = false; }
@@ -487,7 +549,7 @@ unsafe fn draw_quota_body(
 
 pub unsafe fn panel(data: &PanelData<'_>, weekday_fn: fn(u64) -> String) -> Result<Surface, String> {
     let display = if data.tab < 3 { displayed(data.items, data.tab, data.scroll) } else { Vec::new() };
-    let h = panel_height(data.tab, display.len(), data.benefits.len());
+    let h = panel_height(data.tab, display.len(), data.benefits.len()) + extra(data.tab,data.pools);
     let footer = h - FOOTER;
     let mut s = Surface::new(W, h)?;
     s.round(0, 0, W, h, 10.0, BORDER);
@@ -505,7 +567,32 @@ pub unsafe fn panel(data: &PanelData<'_>, weekday_fn: fn(u64) -> String) -> Resu
 
     // 主体
     if data.tab == TAB_QUOTA {
-        draw_quota_body(&mut s, data.quota, data.warm_enabled, data.hover, data.refilled_ack, data.now, weekday_fn);
+        // Render into the viewport only. Both GDI text and pixel primitives are clipped.
+        let mut body=Surface::new(W,footer-HEADER)?;
+        body.pixels().fill(0xff000000|PANEL);
+        draw_quota_body(&mut body,data,weekday_fn);
+        if let Some(i)=data.menu {
+            let y=menu_y(i,data.pools,data.scroll);
+            body.round(190,y,226,72,9.,BORDER);
+            body.round(191,y+1,224,70,8.,0x21242b);
+            for (j,label) in ["新任务  ·  选 .md，临时副桌","续跑卡住任务  ·  选项目，原位接续"].iter().enumerate(){
+                let top=y+4+j as i32*32;
+                let over=data.hover==Hit::Pick(i,j==0);
+                if over {body.round(194,top,218,32,6.,HOVER)}
+                body.round(203,top+13,6,6,3.,if j==0{CYAN}else{AMBER});
+                body.text(label,217,top,193,32,12,false,TEXT,false);
+            }
+        }
+        let max=max_scroll(data.pools);
+        if max>0 {
+            let thumb=(body.h*body.h/content(data.pools)).max(20);
+            let y=(body.h-thumb)*data.scroll.min(max) as i32/max as i32;
+            body.round(W-7,y,3,thumb,1.5,0x526071);
+        }
+        for (row,src) in body.pixels().chunks_exact(W as usize).enumerate(){
+            let off=(HEADER as usize + row)*W as usize;
+            s.pixels()[off+1..off+W as usize-1].copy_from_slice(&src[1..W as usize-1]);
+        }
     } else if data.tab == TAB_BENEFITS {
         for (row, b) in data.benefits.iter().enumerate() {
             let y = HEADER + BENEFIT_PAD_TOP + (row as i32) * BENEFIT_ROW;
@@ -579,6 +666,35 @@ mod layout_tests {
         }
     }
 
+    #[test]
+    fn full_branch_copy_hit_and_clear_have_disjoint_targets() {
+        let root=std::env::temp_dir().join(promptbox_rust::unique_id());
+        std::fs::create_dir(&root).unwrap();
+        let branch="hcue/20261228-0302-proof-1234567";
+        let data=serde_json::json!({"codex":[{"kind":"new_spec","id":"1","repo_root":root,
+            "spec_path":root.join("proof.md"),"status":"Done","fire_at":1,"attempt_at":2,
+            "branch":branch,"summary":"","resume_opt_in":false}],"gemini":[],"claude":[]});
+        std::fs::write(root.join("tasks-state.json"),data.to_string()).unwrap();
+        let s=promptbox_rust::task::Scheduler::load(&root);
+        let target=|x|panel_hit(x,206,TAB_QUOTA,&[],6,&s.pools,0,None);
+        let Hit::CopyBranch(pool,index)=target(267) else {panic!("expected branch target")};
+        assert_eq!(s.pools[pool][index].branch,branch);
+        assert_eq!(target(390),Hit::TaskAction(0,0,false));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn running_dot_fades_then_brightens_in_1200ms() {
+        let frames:Vec<_>=(0..=30).map(|n| {
+            let mut s=unsafe{capsule_frame(false,CapsuleState::TaskActive,Some(n*40)).unwrap()};
+            s.pixels().chunks(CAP_W as usize).nth(14).unwrap()[..40].iter().map(|p|p & 255).max().unwrap()
+        }).collect();
+        assert_eq!(frames[0],frames[30]);
+        assert!(frames[0]>frames[15]);
+        assert!(frames[..=15].windows(2).all(|pair|pair[0]>=pair[1]));
+        assert!(frames[15..].windows(2).all(|pair|pair[0]<=pair[1]));
+    }
+
     fn test_lines(t: &str) -> [String; 2] { preview_lines(t, |s| s.chars().count() <= 27) }
 
     #[test]
@@ -646,8 +762,9 @@ mod layout_tests {
     }
 
     #[test]
-    fn capsule_supports_all_five_states() {
+    fn capsule_supports_all_six_states() {
         for state in [
+            CapsuleState::TaskActive,
             CapsuleState::Error,
             CapsuleState::Low,
             CapsuleState::Refilled,
@@ -659,4 +776,40 @@ mod layout_tests {
             assert!(s.pixels().contains(&(0xff000000 | state.color())));
         }
     }
+}
+
+unsafe fn draw_task(s:&mut Surface,t:&Task,y:i32,p:usize,row:usize,waiting:bool,hover:Hit){
+    use Status::*;
+    let over=hover==Hit::TaskAction(p,row,false);
+    let (bg,color,label,action)=match t.status {
+        Armed=>(0x2b2f39,0x8b9cff,if waiting || t.chain {"顺延待发"}else{"回满+2m"},"取消"),
+        Running=>(0x2b3146,0x8b9cff,if t.spec_path.is_some(){"副桌执行中"}else{"原位续跑中"},"中止"),
+        Paused=>(0x35322d,AMBER,if t.resume_opt_in{"回满+2m 续跑"}else{&t.summary},"×"),
+        Done=>(if hover==Hit::CopyBranch(p,row){0x304248}else{0x28363b},CYAN,
+               if t.branch.is_empty(){"已续跑完成"}else{"已完成"},"清除"),
+        Failed=>(0x382b30,RED,t.summary.as_str(),"清除"),
+    };
+    s.round(22,y,392,23,5.,bg);
+    s.round(29,y+9,6,6,3.,color);
+    s.text(&format!("#{}",row+1),39,y,27,23,11,false,MUTED,false);
+    let new=t.spec_path.is_some();
+    s.round(66,y+3,41,17,3.,if new{0x2a3a44}else{0x3d382b});
+    s.text(if new{"新任务"}else{"续跑"},66,y,41,23,11,false,if new{CYAN}else{AMBER},true);
+    let end=if t.status==Paused{317}else{368};
+    let sub=if t.status==Done && new {
+        // Short timestamp in the row, full collision-safe ref on click.
+        let short=t.branch.strip_prefix("hcue/").and_then(|b|b.get(4..13));
+        match short {Some(s)=>format!("{label} · hcue/{s}"),None=>format!("{label} · {}",t.branch)}
+    }else{label.to_owned()};
+    let sw=s.measure(&sub,11,false).min(end-161)+2;
+    s.text(&t.name(),113,y,end-sw-119,23,12,false,TEXT,false);
+    s.text_aligned(&sub,end-sw,y,sw,23,11,false,if t.status==Armed{MUTED}else{color},DT_RIGHT);
+    if t.status==Paused {
+        let on=t.resume_opt_in;
+        s.round(322,y+2,65,19,5.,if hover==Hit::TaskAction(p,row,true){HOVER}else if on{BTN_ON}else{BTN_IDLE});
+        s.round(329,y+9,6,6,3.,if on{GREEN}else{MUTED});
+        s.text(if on{"续跑开"}else{"续跑关"},336,y,48,23,12,false,if on{TEXT}else{MUTED},true);
+    }
+    let x=if t.status==Paused{388}else{370};
+    s.text(action,x,y,414-x,23,if action=="×"{16}else{12},false,if over{TEXT}else if t.status==Running{RED}else{MUTED},true);
 }

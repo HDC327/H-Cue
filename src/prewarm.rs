@@ -20,7 +20,12 @@ fn parse_quota(raw:&str)->R<Quota>{
     for field in ["primary","secondary"]{
         let w=&r[field];
         let Some(used)=w["usedPercent"].as_f64().filter(|v|(0.0..=100.0).contains(v)) else {continue};
-        let Some(reset)=w["resetsAt"].as_u64().filter(|n|*n>0) else {continue};
+        // An unused subscription can report no countdown. Never invent a future reset.
+        let reset=match w["resetsAt"].as_u64(){
+            Some(t) if t>0=>t,
+            _ if used==0. && w["resetsAt"].is_null()=>0,
+            _=>continue,
+        };
         let window=Window{used,reset};
         match w["windowDurationMins"].as_u64(){Some(300)=>five=Some(window),Some(10080)=>week=Some(window),_=>{}}
     }
@@ -69,7 +74,7 @@ fn last_attempt(root:&Path)->R<u64>{
         Err(_)=>Err("无法读取预热记录".into())
     }
 }
-fn executable()->R<PathBuf>{
+pub(crate) fn executable()->R<PathBuf>{
     // npm official Windows distribution and standalone CLI. Never run a shell shim.
     for base in std::env::var_os("APPDATA").into_iter().map(PathBuf::from){
         let p=base.join("npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe");
@@ -161,9 +166,9 @@ impl Outcome {
     pub fn to_provider_quota(&self) -> ProviderQuota {
         ProviderQuota {
             five_pct: quota::codex_remaining_pct(self.used),
-            five_reset: Some(self.reset),
+            five_reset: (self.reset>0).then_some(self.reset),
             week_pct: quota::codex_remaining_pct(self.week),
-            week_reset: Some(self.week_reset),
+            week_reset: (self.week_reset>0).then_some(self.week_reset),
         }
     }
 }
@@ -173,9 +178,9 @@ pub fn query_snapshot(root:&Path,stop:&AtomicBool)->R<ProviderQuota>{
     let q=query(&exe,&work,stop)?;
     Ok(ProviderQuota{
         five_pct:quota::codex_remaining_pct(q.five.used),
-        five_reset:Some(q.five.reset),
+        five_reset:(q.five.reset>0).then_some(q.five.reset),
         week_pct:quota::codex_remaining_pct(q.week.used),
-        week_reset:Some(q.week.reset),
+        week_reset:(q.week.reset>0).then_some(q.week.reset),
     })
 }
 pub fn probe(root:&Path)->R<Outcome>{
@@ -197,6 +202,7 @@ pub fn run(root:&Path,stop:&AtomicBool)->R<Outcome>{
     if old.as_deref()!=Some(snapshot.as_str()){atomic(&observation,&snapshot)?;}
     let (due,receipt)=match action{
         Action::Wait(t)=>(t,None),
+        Action::Ping if crate::task::reserved(0)=>(at+60,None),
         Action::Ping=>{
             // Persist the attempt before sending. An ambiguous completion never causes a duplicate.
             atomic(&root.join("prewarm-last.txt"),&at.to_string())?;

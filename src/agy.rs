@@ -5,7 +5,7 @@ use std::{fs,io::{BufRead,BufReader},path::{Path,PathBuf},process::{Child,Comman
 use std::os::windows::process::CommandExt;
 const PATROL:u64=1800;
 const WINDOW:u64=18000;
-const MODELS:[&str;2]=["gemini-helium-low","claude-sonnet-5-5-low"];
+pub(crate) const MODELS:[&str;2]=["gemini-helium-low","claude-sonnet-5-5-low"];
 pub const NAMES:[&str;2]=["Gemini","Claude"];
 const IDS:[(&str,&str);2]=[("gemini-5h","gemini-weekly"),("3p-5h","3p-weekly")];
 const SETTINGS:&str=r#"{"useG1Credits":false,"modelProvider":"","permissions":{"deny":["command(*)","read_file(*)","write_file(*)","mcp(*)","read_url(*)","execute_url(*)","download_url(*)"]}}"#;
@@ -63,7 +63,7 @@ fn receipt(v:&Value)->Option<(String,u64)>{
  let id=v["conversation_id"].as_str().filter(|s|!s.is_empty()&&s.len()<128&&s.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'))?;
  Some((id.to_string(),v["usage"]["output_tokens"].as_u64().filter(|n|*n>0)?))
 }
-fn executable()->R<PathBuf>{
+pub(crate) fn executable()->R<PathBuf>{
  if let Some(base)=std::env::var_os("LOCALAPPDATA"){let p=PathBuf::from(base).join("agy/bin/agy.exe");if p.is_file(){return Ok(p)}}
  if let Some(paths)=std::env::var_os("PATH"){for p in std::env::split_paths(&paths){let exe=p.join("agy.exe");if exe.is_file(){return Ok(exe)}}}
  Err("未找到 Antigravity 官方 CLI".into())
@@ -133,6 +133,7 @@ fn run_one(root:&Path,work:&Path,exe:&Path,i:usize,q:Pool,stop:&AtomicBool)->R<O
  let previous=read_last(&last)?;
  let due=decide(q,at,previous,old).ok_or("AGY 额度时间缺失或过期")?;
  if old!=Some(q){atomic(&state,&encode(q))?}
+ let due=if due<=at && crate::task::reserved(i+1){at+60}else{due};
  let receipt=if due<=at{
   if stop.load(Ordering::Acquire){return Err("已关闭预热".into())}
   atomic(&last,&at.to_string())?; // persist before sending; uncertain response cannot resend

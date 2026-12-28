@@ -25,7 +25,7 @@ use windows_sys::Win32::{
     },
 };
 use promptbox_rust::{
-    self as bank, agy,
+    self as bank, agy, task,
     prewarm::{self, Outcome},
     quota::{self, CapsuleState, ProviderQuota, QuotaSnapshot},
     Benefit, BUILTIN_BENEFITS, CoverMode, Prompt, R, TAB_QUOTA,
@@ -44,6 +44,10 @@ const RECOVER: usize = 4;
 const WARM_TIMER: usize = 5;
 const AGY_TIMER: usize = 6;
 const REFRESH_TIMER: usize = 7;
+const TASK_TIMER: usize = 8;
+const PULSE: usize = 9;
+const SCROLL_TIMER: usize = 10;
+const PICK: u32 = WM_APP + 10;
 
 const MSG_SYNC: u32 = WM_APP + 3;
 const SHOW: u32 = WM_APP + 4;
@@ -95,6 +99,11 @@ struct App {
     root: std::path::PathBuf,
 
     // 额度快照与只读刷新（与预热开关完全解耦）
+    scheduler: task::Scheduler,
+    wake: bool,
+    pulse: Option<Instant>,
+    menu: Option<usize>,
+    scroll_target: usize,
     quota: QuotaSnapshot,
     refilled_ack: bool,
     codex_refreshing: bool,
@@ -132,11 +141,51 @@ impl App {
     }
 
     fn capsule_state(&self) -> CapsuleState {
-        quota::compute_capsule_state(
+        let base=quota::compute_capsule_state(
             &self.quota.providers,
             self.warm_flags(),
             self.refilled_ack,
-        )
+        );
+        quota::task_state(base,self.scheduler.failed() || self.wake!=self.scheduler.active(),
+                          self.scheduler.active(),self.scheduler.unread())
+    }
+
+    unsafe fn sync_tasks(&mut self) {
+        let active=self.scheduler.active();
+        if self.wake!=active {
+            let ok=if active {native::acquire_wake_lock()} else {native::release_wake_lock()};
+            if ok { self.wake=active; }
+            native::log("wake", &format!("system_required={active} success={ok}"));
+        }
+        if self.scheduler.running() && self.pulse.is_none(){
+            self.pulse=Some(Instant::now());
+            SetTimer(self.cap,PULSE,40,None);
+        } else if !self.scheduler.running() && self.pulse.take().is_some(){
+            KillTimer(self.cap,PULSE);
+        }
+        if self.tab==TAB_QUOTA {
+            self.scroll=self.scroll.min(render::max_scroll(&self.scheduler.pools));
+            self.scroll_target=self.scroll_target.min(render::max_scroll(&self.scheduler.pools));
+        }
+        self.render_cap();
+        self.redraw();
+    }
+
+    unsafe fn picked(&mut self, pool:usize, new_spec:bool, selection:R<Option<std::path::PathBuf>>) {
+        self.modal=false;
+        let result=selection.and_then(|path|{
+            let Some(path)=path else{return Ok(None)};
+            let at=task::trigger(self.quota.providers[pool].quota,prewarm::now())?;
+            self.scheduler.add(pool,&path,new_spec,at)?;
+            Ok(Some(()))
+        });
+        match result {
+            Ok(Some(()))=>self.set_status("已预约，回满 2 分钟后执行",true,true),
+            Ok(None)=>{},
+            Err(e)=>self.set_status(&e,false,true),
+        }
+        self.sync_tasks();
+        self.schedule_hide();
     }
 
     fn header_status(&self) -> (String, bool) {
@@ -144,6 +193,13 @@ impl App {
             return (self.status.clone(), self.status_accent);
         }
         if self.tab == TAB_QUOTA {
+            if let Some(e)=&self.scheduler.error {return (e.clone(),false)}
+            if self.wake != self.scheduler.active() {return ("系统防休眠设置失败".into(),false)}
+            if let Hit::CopyBranch(pool, row) = self.hover {
+                if let Some(t) = self.scheduler.pools[pool].get(row) {
+                    return (t.branch.clone(), true);
+                }
+            }
             if self.codex_refreshing || self.agy_refreshing {
                 return ("刷新中…".into(), false);
             }
@@ -166,7 +222,7 @@ impl App {
 
     unsafe fn render_cap(&mut self) {
         let state = self.capsule_state();
-        if let Ok(s) = render::capsule(self.cap_hover, state) {
+        if let Ok(s) = render::capsule_frame(self.cap_hover, state,self.pulse.map(|t|t.elapsed().as_millis())) {
             let _ = s.update(self.cap, self.x, self.y);
         }
     }
@@ -194,6 +250,8 @@ impl App {
             busy: if self.tab == TAB_QUOTA { is_refresh_busy } else { self.busy },
             status: &status,
             status_accent,
+            pools: &self.scheduler.pools,
+            menu: self.menu,
             quota: &self.quota,
             warm_enabled: self.warm_flags(),
             refilled_ack: self.refilled_ack,
@@ -257,6 +315,8 @@ impl App {
     }
 
     unsafe fn on_enter_quota_tab(&mut self) {
+        self.scheduler.acknowledge();
+        self.render_cap();
         if !self.refilled_ack && self.quota.providers.iter().any(|p| p.refilled) {
             self.refilled_ack = true;
             if self.quota.clear_refilled() {
@@ -272,6 +332,7 @@ impl App {
     unsafe fn open(&mut self) {
         if self.modal || self.panel_open || self.dragged || IsWindowVisible(self.cap) == 0 { return; }
         self.scroll = 0;
+        self.scroll_target=0;
         self.panel_open = true;
         self.hover = Hit::None;
         self.hide_start = None;
@@ -291,6 +352,8 @@ impl App {
         if self.panel_open {
             ShowWindow(self.panel, SW_HIDE);
             self.panel_open = false;
+            self.menu=None;
+            KillTimer(self.cap,SCROLL_TIMER);
             self.hover = Hit::None;
             KillTimer(self.cap, HIDE);
             self.hide_start = None;
@@ -323,7 +386,7 @@ impl App {
 
     fn panel_hit(&self, x: i32, y: i32) -> Hit {
         let disp = if self.tab < 3 { render::displayed(&self.items, self.tab, self.scroll) } else { Vec::new() };
-        render::hit(x, y, self.tab, &disp, self.benefits.len())
+        render::panel_hit(x, y, self.tab, &disp, self.benefits.len(),&self.scheduler.pools,self.scroll,self.menu)
     }
 
     unsafe fn move_panel(&mut self, x: i32, y: i32) {
@@ -333,6 +396,8 @@ impl App {
         if let Hit::Tab(next) = h {
             if self.tab != next {
                 self.tab = next;
+                KillTimer(self.cap,SCROLL_TIMER);
+                self.scroll_target=0;
                 self.scroll = 0;
                 self.hover = h;
                 if next == TAB_QUOTA {
@@ -349,10 +414,40 @@ impl App {
     }
 
     unsafe fn click_panel(&mut self, x: i32, y: i32) {
-        match self.panel_hit(x, y) {
+        let hit=self.panel_hit(x,y);
+        if self.menu.take().is_some(){self.redraw();}
+        match hit {
+            Hit::Arm(pool)=>{
+                KillTimer(self.cap,SCROLL_TIMER);
+                self.scroll_target=self.scroll;
+                match task::trigger(self.quota.providers[pool].quota,prewarm::now()){
+                    Ok(_)=>self.menu=Some(pool),
+                    Err(e)=>self.set_status(&e,false,true),
+                }
+                self.redraw();
+            }
+            Hit::Pick(pool,new_spec)=>{
+                self.cancel_hide();
+                self.modal=true;
+                PostMessageW(self.cap,PICK,pool,new_spec as isize);
+            }
+            Hit::TaskAction(pool,row,toggle)=>{
+                if let Err(e)=self.scheduler.action(pool,row,toggle,self.quota.providers[pool].quota){
+                    self.set_status(&e,false,true);
+                }
+                self.hover=Hit::None;
+                self.sync_tasks();
+            }
+            Hit::CopyBranch(pool,row)=>{
+                let ok=native::clipboard(self.panel,&self.scheduler.pools[pool][row].branch).is_ok();
+                self.set_status(if ok {"已复制分支名"}else{"复制失败"},ok,true);
+                self.redraw();
+            }
             Hit::Tab(next) => {
                 if self.tab != next {
                     self.tab = next;
+                    KillTimer(self.cap,SCROLL_TIMER);
+                    self.scroll_target=0;
                     self.scroll = 0;
                     if next == TAB_QUOTA { self.on_enter_quota_tab(); }
                     self.redraw();
@@ -718,8 +813,15 @@ impl App {
     }
 
     unsafe fn wheel(&mut self, w: WPARAM) {
-        if self.tab >= 3 { return; }
         let delta = ((w >> 16) as u16 as i16) as i32;
+        if self.tab==TAB_QUOTA {
+            self.menu=None;
+            self.hover=Hit::None;
+            self.scroll_target=(self.scroll_target as i32 - delta*48/120).clamp(0,render::max_scroll(&self.scheduler.pools) as i32) as usize;
+            SetTimer(self.cap,SCROLL_TIMER,16,None);
+            return;
+        }
+        if self.tab >= 3 {return;}
         let max = self.items.iter().filter(|x| x.stage == self.tab).count().saturating_sub(MAX_ROWS);
         if delta < 0 {
             self.scroll = (self.scroll + 1).min(max);
@@ -732,6 +834,14 @@ impl App {
 }
 
 unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if m==PICK {
+        let owner=APP.with(|c|c.try_borrow().ok().and_then(|v|v.as_ref().filter(|a|a.modal && a.cap==h && w<3).map(|a|a.panel)));
+        if let Some(owner)=owner {
+            let result=native::pick_task(owner,l!=0);
+            APP.with(|c|if let Some(a)=c.borrow_mut().as_mut(){a.picked(w,l!=0,result)});
+        }
+        return 0;
+    }
     let handled = APP.with(|cell| {
         let Ok(mut cell) = cell.try_borrow_mut() else { return None; };
         let Some(a) = cell.as_mut() else { return None; };
@@ -823,6 +933,18 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
                                 a.cancel_hide();
                             }
                         }
+                        TASK_TIMER => {
+                            if a.scheduler.tick(prewarm::now()) || a.wake!=a.scheduler.active() {
+                                a.sync_tasks();
+                            }
+                        }
+                        PULSE => a.render_cap(),
+                        SCROLL_TIMER => {
+                            let step=a.scroll.abs_diff(a.scroll_target).div_ceil(3);
+                            if a.scroll<a.scroll_target {a.scroll+=step;} else {a.scroll-=step;}
+                            if a.scroll==a.scroll_target {KillTimer(a.cap,SCROLL_TIMER);}
+                            a.redraw();
+                        }
                         WARM_TIMER => a.warm_tick(),
                         AGY_TIMER => a.agy_tick(),
                         REFRESH_TIMER => a.refresh_all_quotas(false),
@@ -862,7 +984,7 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
             MSG_QUOTA_CODEX => { a.codex_quota_finished(); return Some(0); }
             MSG_QUOTA_AGY => { a.agy_quota_finished(); return Some(0); }
             WM_CLOSE => { if cap { PostQuitMessage(0); } else { a.hide(); } return Some(0); }
-            WM_DESTROY => { if cap { PostQuitMessage(0); } return Some(0); }
+            WM_DESTROY => { if cap { if a.wake {native::release_wake_lock();a.wake=false;} PostQuitMessage(0); } return Some(0); }
             _ => {}
         }
         None
@@ -926,7 +1048,7 @@ unsafe fn render_diagnostics(out_dir: &std::path::Path) -> R<String> {
             busy: false,
             status,
             status_accent: tab == 0,
-            quota: &mock_snap,
+            pools:&Default::default(), menu:None, quota: &mock_snap,
             warm_enabled: [true, true, false],
             refilled_ack: false,
             now,
@@ -951,7 +1073,7 @@ unsafe fn render_diagnostics(out_dir: &std::path::Path) -> R<String> {
         busy: false,
         status: "刚刚更新",
         status_accent: true,
-        quota: &err_snap,
+        pools:&Default::default(), menu:None, quota: &err_snap,
         warm_enabled: [true, true, false],
         refilled_ack: false,
         now,
@@ -961,6 +1083,7 @@ unsafe fn render_diagnostics(out_dir: &std::path::Path) -> R<String> {
 
     // 导出五态胶囊灯
     for (name, st) in [
+        ("active",CapsuleState::TaskActive),
         ("error", CapsuleState::Error),
         ("low", CapsuleState::Low),
         ("refilled", CapsuleState::Refilled),
@@ -1023,7 +1146,7 @@ unsafe fn live_quota_probe(out_path: &std::path::Path) -> R<String> {
         busy: false,
         status: "刚刚更新",
         status_accent: true,
-        quota: &snap,
+        pools:&Default::default(), menu:None, quota: &snap,
         warm_enabled: [false, false, false],
         refilled_ack: false,
         now,
@@ -1066,7 +1189,12 @@ fn main() {
             std::process::exit(if r.is_ok() { 0 } else { 1 });
         }
 
-        let mutex = CreateMutexW(null(), 1, wide(r"Local\HDC.PromptBox.RustV3").as_ptr());
+        let instance_name=r"Local\HDC.PromptBox.RustV3";
+        #[cfg(feature="diagnostics")]
+        let instance_name=if args.iter().any(|s|s=="--isolated-diagnostics") {
+            r"Local\HDC.PromptBox.IsolatedDiagnostics"
+        } else {instance_name};
+        let mutex = CreateMutexW(null(), 1, wide(instance_name).as_ptr());
         if mutex.is_null() { return; }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if args.iter().any(|a| a == "--show") {
@@ -1105,7 +1233,10 @@ fn main() {
         let quota = QuotaSnapshot::load(&root);
         let has_refilled = quota.providers.iter().any(|p| p.refilled);
 
+        let ole=windows_sys::Win32::System::Ole::OleInitialize(null());
         let a = App {
+            scheduler:task::Scheduler::load(&root),
+            wake:false,pulse:None,menu:None,scroll_target:0,
             cap, panel,
             items: prompts,
             benefits: BUILTIN_BENEFITS.to_vec(),
@@ -1153,6 +1284,8 @@ fn main() {
             let mut c = c.borrow_mut();
             let a = c.as_mut().unwrap();
             a.place();
+            a.sync_tasks();
+            SetTimer(a.cap,TASK_TIMER,400,None);
             if a.warm_enabled { a.schedule_warm(0); }
             if a.agy_mask != 0 { a.schedule_agy(0); }
             // 启动时对未开启预热的一侧执行只读查询，避免与立即触发的预热线程重复拉起同一 CLI
@@ -1174,11 +1307,17 @@ fn main() {
 
         CAP_FOR_EVENT.store(0, Ordering::Relaxed);
         if !hook.is_null() { UnhookWinEvent(hook); }
-        for t in [TICK, HIDE, STATUS, RECOVER, WARM_TIMER, AGY_TIMER, REFRESH_TIMER] {
+        for t in [TICK, HIDE, STATUS, RECOVER, WARM_TIMER, AGY_TIMER, REFRESH_TIMER,TASK_TIMER,PULSE,SCROLL_TIMER] {
             KillTimer(cap, t);
         }
         APP.with(|c| {
             if let Some(a) = c.borrow_mut().as_mut() {
+                a.scheduler.shutdown();
+                if a.wake {
+                    let ok=native::release_wake_lock();
+                    native::log("wake",&format!("exit system_required=false success={ok}"));
+                    a.wake=false;
+                }
                 if let Some(s) = &a.warm_cancel { s.store(true, Ordering::Release); }
                 if let Some(s) = &a.agy_cancel { s.store(true, Ordering::Release); }
                 if let Some(w) = a.warm_worker.take() { let _ = w.join(); }
@@ -1187,6 +1326,7 @@ fn main() {
         });
         DestroyWindow(panel);
         DestroyWindow(cap);
+        if ole>=0 {windows_sys::Win32::System::Ole::OleUninitialize();}
         ReleaseMutex(mutex);
         CloseHandle(mutex);
     }

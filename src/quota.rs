@@ -1,4 +1,4 @@
-//! Pure quota model, burn-rate pacing, smart router, and capsule five-state machine.
+//! Pure quota model, burn-rate pacing, smart router, and capsule state machine.
 use crate::{atomic, R};
 use serde_json::{json, Value};
 use std::{fs, path::Path};
@@ -363,6 +363,7 @@ pub fn compute_smart_router(providers: &[ProviderSnapshot; 3], now: u64) -> Rout
 /// 胶囊五态优先级：珊瑚红 > 琥珀黄 > 青蓝回血 > 翠绿 > 浅灰
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapsuleState {
+    TaskActive,
     Error,
     Low,
     Refilled,
@@ -374,6 +375,7 @@ impl CapsuleState {
     pub fn color(self) -> u32 {
         match self {
             CapsuleState::Error => 0xff7c82,
+            CapsuleState::TaskActive => 0x8b9cff,
             CapsuleState::Low => 0xf2b866,
             CapsuleState::Refilled => 0x65cce6,
             CapsuleState::Connected => 0x68dfa0,
@@ -400,6 +402,13 @@ pub fn compute_capsule_state(
         return CapsuleState::Connected;
     }
     CapsuleState::Off
+}
+
+pub fn task_state(base: CapsuleState, failed: bool, active: bool, unread: bool) -> CapsuleState {
+    if failed || base==CapsuleState::Error { CapsuleState::Error }
+    else if active { CapsuleState::TaskActive }
+    else if unread && base!=CapsuleState::Low { CapsuleState::Refilled }
+    else { base }
 }
 
 /// 单池预热按钮小圆点颜色

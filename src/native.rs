@@ -198,3 +198,49 @@ pub fn log(event: &str, data: &str) {
         let _ = writeln!(f, "[{event}] {data}");
     }
 }
+
+pub unsafe fn acquire_wake_lock() -> bool {
+    use windows_sys::Win32::System::Power::*;
+    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) != 0
+}
+
+pub unsafe fn release_wake_lock() -> bool {
+    use windows_sys::Win32::System::Power::*;
+    let previous = SetThreadExecutionState(ES_CONTINUOUS);
+    log("wake-release", &format!("previous_system_required={} api_success={}",
+        previous & ES_SYSTEM_REQUIRED != 0, previous != 0));
+    previous != 0
+}
+
+// Called outside the APP borrow. Native modal loops still dispatch scheduler timers.
+pub unsafe fn pick_task(owner: HWND, new_spec: bool) -> R<Option<PathBuf>> {
+    use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::{Controls::Dialogs::*, Shell::*}};
+    use std::{os::windows::ffi::OsStringExt, ffi::OsString};
+    let mut buf = vec![0u16; 32768];
+    if new_spec {
+        let filter = wide("Markdown 任务文档 (*.md)\0*.md\0");
+        let title = wide("预约新任务 · 在临时副桌执行");
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: owner, lpstrFile: buf.as_mut_ptr(), nMaxFile: buf.len() as u32,
+            lpstrFilter: filter.as_ptr(), lpstrTitle: title.as_ptr(),
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+            ..zeroed()
+        };
+        if GetOpenFileNameW(&mut ofn) == 0 {
+            return if CommDlgExtendedError() == 0 { Ok(None) } else { Err("无法打开文件选择框".into()) };
+        }
+    } else {
+        let title = wide("选择要原位续跑的项目目录");
+        let info = BROWSEINFOW { hwndOwner: owner, lpszTitle: title.as_ptr(),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX | BIF_NONEWFOLDERBUTTON,
+            ..zeroed() };
+        let pidl = SHBrowseForFolderW(&info);
+        if pidl.is_null() { return Ok(None); }
+        let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr());
+        CoTaskMemFree(pidl.cast());
+        if ok == 0 { return Err("无法读取项目路径".into()); }
+    }
+    let n = buf.iter().position(|&x| x == 0).unwrap_or(buf.len());
+    Ok(Some(OsString::from_wide(&buf[..n]).into()))
+}
