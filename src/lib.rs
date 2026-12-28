@@ -222,7 +222,7 @@ pub fn unique_id() -> String {
     format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos())
 }
 
-const DEFAULT_REPO: &str = "HDC327/promptbox-rust";
+const DEFAULT_REPO: &str = "HDC327/H-Cue";
 
 pub fn repo_endpoint(repo: &str) -> R<String> {
     let valid = |v: &str| !v.is_empty() && v != "." && v != ".." && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));

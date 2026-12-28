@@ -4,7 +4,7 @@
 
 一个用 Rust 和 Windows 原生 API 写的小工具。常驻任务栏边缘，鼠标一放上去就显示提示词、额度与独立权益入口，不占用全局快捷键，点击即复制。适合 Codex、Claude Code、Cursor、Antigravity、Trae 等日常协作场景。
 
-[下载 Windows 绿色版](https://github.com/HDC327/promptbox-rust/releases/latest)
+[下载 Windows 绿色版](https://github.com/HDC327/H-Cue/releases/latest)
 
 ![任务栏胶囊](assets/capsule.png)
 
