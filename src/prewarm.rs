@@ -7,6 +7,7 @@ use std::os::windows::process::CommandExt;
 const WINDOW:u64=5*3600;
 const NO_WINDOW:u64=5;
 const PATROL:u64=30*60;
+const PING_MODEL:&str="gpt-6-luna";
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Light { Off, Connected, Error }
 #[derive(Clone,Copy,Debug)] struct Window { used:f64, reset:u64 }
 #[derive(Clone,Copy,Debug)] struct Quota { five:Window, week:Window }
@@ -85,20 +86,20 @@ pub(crate) fn executable()->R<PathBuf>{
     if let Some(paths)=std::env::var_os("PATH"){for p in std::env::split_paths(&paths){let exe=p.join("codex.exe");if exe.is_file(){return Ok(exe)}}}
     Err("未找到官方 Codex CLI".into())
 }
-struct OwnedChild(Child);
+pub(crate) struct OwnedChild(pub(crate) Child);
 impl Drop for OwnedChild{fn drop(&mut self){if self.0.try_wait().ok().flatten().is_none(){let _=self.0.kill();let _=self.0.wait();}}}
-fn spawn(exe:&Path,root:&Path,args:&[&str])->R<OwnedChild>{
+pub(crate) fn spawn(exe:&Path,root:&Path,args:&[&str])->R<OwnedChild>{
     let child=Command::new(exe).args(args).current_dir(root).creation_flags(0x08000000)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"官方 Codex 进程无法启动")?;
     Ok(OwnedChild(child))
 }
-fn lines(child:&mut OwnedChild)->R<mpsc::Receiver<String>>{
+pub(crate) fn lines(child:&mut OwnedChild)->R<mpsc::Receiver<String>>{
     let out=child.0.stdout.take().ok_or("Codex 无输出")?;
     let(tx,rx)=mpsc::channel();
     thread::spawn(move||{for l in BufReader::new(out).lines().map_while(Result::ok){if tx.send(l).is_err(){break}}});
     Ok(rx)
 }
-fn reply(tx:&mpsc::Receiver<String>,id:u64,stop:&AtomicBool)->R<Value>{
+pub(crate) fn reply(tx:&mpsc::Receiver<String>,id:u64,stop:&AtomicBool)->R<Value>{
     let start=Instant::now();
     while start.elapsed()<Duration::from_secs(30)&&!stop.load(Ordering::Acquire){
         match tx.recv_timeout(Duration::from_millis(200)){
@@ -125,23 +126,28 @@ fn query(exe:&Path,root:&Path,stop:&AtomicBool)->R<Quota>{
     let value=reply(&rx,2,stop)?;drop(input);
     parse_quota(&value.to_string())
 }
-#[derive(Debug)]pub struct Completion{pub id:String,pub output_tokens:u64}
+#[derive(Debug)]pub struct Completion{pub id:String,pub input_tokens:u64,pub cached_input_tokens:u64,pub output_tokens:u64}
 fn completion(bytes:&[u8])->Option<Completion>{
-    let mut id=None;let mut output=None;
+    let mut id=None;let mut input=0u64;let mut cached=0u64;let mut output=None;
     for l in String::from_utf8_lossy(bytes).lines(){if let Ok(v)=serde_json::from_str::<Value>(l){
         match v["type"].as_str(){
             Some("thread.started")=>id=v["thread_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=128&&s.chars().all(|c|c.is_ascii_alphanumeric()||c=='-')).map(str::to_owned),
-            Some("turn.completed")=>output=v["usage"]["output_tokens"].as_u64().filter(|n|*n>0),
+            Some("turn.completed")=>{
+                let u=&v["usage"];
+                input=u["input_tokens"].as_u64().unwrap_or(0);
+                cached=u["cached_input_tokens"].as_u64().unwrap_or(0);
+                output=u["output_tokens"].as_u64().filter(|n|*n>0);
+            }
             Some("turn.failed")|Some("error")=>return None,
             Some("item.started")|Some("item.completed") if matches!(v["item"]["type"].as_str(),Some("command_execution"|"mcp_tool_call"|"web_search"|"file_change"))=>return None,
             _=>{}
         }
     }}
-    Some(Completion{id:id?,output_tokens:output?})
+    Some(Completion{id:id?,input_tokens:input,cached_input_tokens:cached,output_tokens:output?})
 }
 #[cfg(test)]fn turn_completed(bytes:&[u8])->bool{completion(bytes).is_some()}
 fn ping(exe:&Path,root:&Path,stop:&AtomicBool)->R<Completion>{
-    let mut child=spawn(exe,root,&["exec","--ephemeral","--json","--skip-git-repo-check","--sandbox","read-only","-c","model_reasoning_effort=\"low\"","Reply OK only. Do not use tools, read files, access network tools, or take any actions."])?;
+    let mut child=spawn(exe,root,&["exec","--ephemeral","--json","--skip-git-repo-check","--ignore-user-config","--ignore-rules","--sandbox","read-only","-m",PING_MODEL,"-c","model_reasoning_effort=\"low\"","Reply OK only. Do not use tools, read files, access network tools, or take any actions."])?;
     drop(child.0.stdin.take());
     let rx=lines(&mut child)?;let start=Instant::now();let mut bytes=Vec::new();
     while start.elapsed()<Duration::from_secs(120)&&!stop.load(Ordering::Acquire){

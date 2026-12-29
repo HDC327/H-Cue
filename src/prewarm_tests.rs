@@ -29,8 +29,8 @@ fn quota(five:f64,week:f64)->Quota{Quota{five:Window{used:five,reset:20000},week
 
 #[test]fn ping_receipt_contains_session_id_and_tokens(){
  let good=br#"{"type":"thread.started","thread_id":"test-id"}
-{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}"#;
- let r=completion(good).unwrap();assert_eq!(r.id,"test-id");assert_eq!(r.output_tokens,2);
+{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":2}}"#;
+ let r=completion(good).unwrap();assert_eq!(r.id,"test-id");assert_eq!(r.input_tokens,10);assert_eq!(r.cached_input_tokens,4);assert_eq!(r.output_tokens,2);
  assert!(completion(br#"{"type":"thread.started"}
 {"type":"turn.completed","usage":{"output_tokens":2}}"#).is_none());
 }

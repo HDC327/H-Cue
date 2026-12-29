@@ -8,7 +8,9 @@ const WINDOW:u64=18000;
 pub(crate) const MODELS:[&str;2]=["gemini-helium-low","claude-sonnet-5-5-low"];
 pub const NAMES:[&str;2]=["Gemini","Claude"];
 const IDS:[(&str,&str);2]=[("gemini-5h","gemini-weekly"),("3p-5h","3p-weekly")];
-const SETTINGS:&str=r#"{"useG1Credits":false,"modelProvider":"","permissions":{"deny":["command(*)","read_file(*)","write_file(*)","mcp(*)","read_url(*)","execute_url(*)","download_url(*)"]}}"#;
+const SETTINGS:&str=r#"{"useG1Credits":false,"modelProvider":"","disableSlashCommands":true,"permissions":{"deny":["command(*)","read_file(*)","write_file(*)","mcp(*)","read_url(*)","execute_url(*)","download_url(*)"]}}"#;
+const PING_AGENT_NAME:&str="ping-min";
+const PING_AGENT_MD:&str="---\nname: ping-min\ndescription: Minimal ping responder\nmainAgent: true\nexcludeDefaultComponents: true\ninheritCustomizations: false\ninheritMcp: false\ntools: []\nskills: []\nrules: []\nplugins: []\nmcpServers: []\n---\nReply OK only.\n";
 #[derive(Clone,Copy,Debug,PartialEq)]struct Bucket{left:f64,reset:Option<u64>}
 #[derive(Clone,Copy,Debug,PartialEq)]struct Pool{five:Bucket,week:Bucket}
 fn utc(s:&str)->Option<u64>{
@@ -58,10 +60,19 @@ fn decode(s:&str)->Option<Pool>{
  Some(Bucket{left,reset:if t==0{None}else{Some(t)}})};
  let p=Pool{five:get()?,week:get()?};if it.next().is_some(){None}else{Some(p)}
 }
-fn receipt(v:&Value)->Option<(String,u64)>{
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Receipt{pub id:String,pub input_tokens:u64,pub cache_read_tokens:u64,pub output_tokens:u64,pub thinking_tokens:u64}
+fn receipt(v:&Value)->Option<Receipt>{
  if v["status"].as_str()!=Some("SUCCESS")||v["num_turns"].as_u64()!=Some(1)||v["response"].as_str()?.trim()!="OK"{return None}
  let id=v["conversation_id"].as_str().filter(|s|!s.is_empty()&&s.len()<128&&s.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'))?;
- Some((id.to_string(),v["usage"]["output_tokens"].as_u64().filter(|n|*n>0)?))
+ let u=&v["usage"];
+ Some(Receipt{
+  id:id.to_string(),
+  input_tokens:u["input_tokens"].as_u64().unwrap_or(0),
+  cache_read_tokens:u["cache_read_tokens"].as_u64().unwrap_or(0),
+  output_tokens:u["output_tokens"].as_u64().filter(|n|*n>0)?,
+  thinking_tokens:u["thinking_tokens"].as_u64().unwrap_or(0),
+ })
 }
 pub(crate) fn executable()->R<PathBuf>{
  if let Some(base)=std::env::var_os("LOCALAPPDATA"){let p=PathBuf::from(base).join("agy/bin/agy.exe");if p.is_file(){return Ok(p)}}
@@ -70,7 +81,7 @@ pub(crate) fn executable()->R<PathBuf>{
 }
 struct Owned(Child);
 impl Drop for Owned{fn drop(&mut self){if self.0.try_wait().ok().flatten().is_none(){let _=self.0.kill();let _=self.0.wait();}}}
-fn cli(exe:&Path,work:&Path,args:&[&str],timeout:u64,stop:&AtomicBool,stream:bool)->R<String>{
+pub(crate) fn cli(exe:&Path,work:&Path,args:&[&str],timeout:u64,stop:&AtomicBool,stream:bool)->R<String>{
  if stop.load(Ordering::Acquire){return Err("已取消".into())}
  let mut child=Owned(Command::new(exe).args(args).current_dir(work).creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"AGY 无法启动")?);
  let (tx,rx)=mpsc::channel();let out=child.0.stdout.take().ok_or("AGY 无输出")?;
@@ -87,18 +98,32 @@ fn cli(exe:&Path,work:&Path,args:&[&str],timeout:u64,stop:&AtomicBool,stream:boo
  }
  Err("AGY 查询或请求超时/取消".into())
 }
-fn ping(exe:&Path,work:&Path,i:usize,stop:&AtomicBool)->R<(String,u64)>{
- let raw=cli(exe,work,&["-p","Reply OK only. Do not use tools, read files, access websites, or take any actions.","--model",MODELS[i],"--mode","plan","--output-format","stream-json","--print-timeout","90s","--settings",SETTINGS],120,stop,true)?;
+fn write_if_changed(path:&Path,contents:&str)->R<()>{
+ if fs::read_to_string(path).ok().as_deref()==Some(contents){return Ok(())}
+ atomic(path,contents)
+}
+fn prepare_ping_files(work:&Path)->R<PathBuf>{
+ let agent_dir=work.join(".agents").join("agents");
+ fs::create_dir_all(&agent_dir).map_err(|_|"无法创建 AGY 预热代理目录")?;
+ write_if_changed(&agent_dir.join("ping-min.md"),PING_AGENT_MD)?;
+ let settings_path=work.join("ping-settings.json");
+ write_if_changed(&settings_path,SETTINGS)?;
+ Ok(settings_path)
+}
+fn ping(exe:&Path,work:&Path,i:usize,stop:&AtomicBool)->R<Receipt>{
+ let settings_path=prepare_ping_files(work)?;
+ let settings_str=settings_path.to_str().ok_or("AGY 配置路径无效")?;
+ let raw=cli(exe,work,&["-p","Reply OK only.","--agent",PING_AGENT_NAME,"--model",MODELS[i],"--disable-slash-commands","--output-format","stream-json","--print-timeout","90s","--settings",settings_str],120,stop,true)?;
  let mut init=false;let mut result=None;
  for l in raw.lines(){let v:Value=serde_json::from_str(l).map_err(|_|"AGY 回执异常")?;
- match v["event"].as_str(){Some("init") if v["init"]["model"].as_str()==Some(MODELS[i])&&v["init"]["permission_mode"].as_str()==Some("request-review")=>init=true,
+ match v["event"].as_str(){Some("init") if v["init"]["model"].as_str()==Some(MODELS[i])&&v["init"]["permission_mode"].as_str()==Some("request-review")&&v["init"]["agent"].as_str()==Some(PING_AGENT_NAME)=>init=true,
  Some("result") if result.is_none()=>result=receipt(&v["result"]),Some("result")=>return Err("AGY 重复回执".into()),_=>{}}}
- if init{result.ok_or("AGY 无有效完成回执".into())}else{Err("AGY 模型或权限不符".into())}
+ if init{result.ok_or("AGY 无有效完成回执".into())}else{Err("AGY 模型、代理或权限不符".into())}
 }
 fn read_last(path:&Path)->R<u64>{match fs::read_to_string(path){Ok(s)=>s.trim().parse().map_err(|_|"AGY 去重记录无效".into()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(0),Err(_)=>Err("AGY 去重记录不可读".into())}}
 pub fn enabled(root:&Path)->u8{fs::read_to_string(root.join("agy-enabled.txt")).ok().and_then(|s|s.trim().parse::<u8>().ok()).filter(|n|*n<=3).unwrap_or(0)}
 pub fn save_enabled(root:&Path,mask:u8)->R<()>{atomic(&root.join("agy-enabled.txt"),&(mask&3).to_string())}
-#[derive(Debug)]pub struct Outcome{pub due:u64,pub left:f64,pub week:f64,pub reset:Option<u64>,pub week_reset:Option<u64>,pub receipt:Option<(String,u64)>}
+#[derive(Debug)]pub struct Outcome{pub due:u64,pub left:f64,pub week:f64,pub reset:Option<u64>,pub week_reset:Option<u64>,pub receipt:Option<Receipt>}
 impl Outcome {
  pub fn to_provider_quota(&self) -> ProviderQuota {
   ProviderQuota {
@@ -166,6 +191,14 @@ mod tests {
  #[test] fn weekly_empty_never_pings(){assert_eq!(decide(q(1.,0.,None),100000,0,None),Some(2000000005));}
  #[test] fn expired_or_missing_nonfresh_fails_closed(){assert_eq!(decide(q(0.8,0.9,None),100000,0,None),None);assert_eq!(decide(q(0.8,0.9,Some(99999)),100000,0,None),None);}
  #[test] fn special_refill_requires_actual_previous_usage(){let old=q(0.5,0.9,Some(101000));assert_eq!(decide(q(1.,1.,Some(118000)),100000,99999,Some(old)),Some(100000));assert_eq!(decide(q(1.,1.,Some(118000)),100000,99999,Some(q(1.,1.,Some(101000)))),Some(117999));}
- #[test] fn bad_receipt_rejected(){let good=serde_json::json!({"conversation_id":"abc-1","status":"SUCCESS","response":"OK\n","num_turns":1,"usage":{"output_tokens":4}});assert_eq!(receipt(&good),Some(("abc-1".to_string(),4)));let mut bad=good.clone();bad["status"]="ERROR".into();assert!(receipt(&bad).is_none());bad=good;bad["usage"]["output_tokens"]=0.into();assert!(receipt(&bad).is_none());}
+ #[test] fn bad_receipt_rejected(){let good=serde_json::json!({"conversation_id":"abc-1","status":"SUCCESS","response":"OK\n","num_turns":1,"usage":{"input_tokens":547,"cache_read_tokens":12,"output_tokens":4,"thinking_tokens":2}});assert_eq!(receipt(&good),Some(Receipt{id:"abc-1".to_string(),input_tokens:547,cache_read_tokens:12,output_tokens:4,thinking_tokens:2}));let mut bad=good.clone();bad["status"]="ERROR".into();assert!(receipt(&bad).is_none());bad=good;bad["usage"]["output_tokens"]=0.into();assert!(receipt(&bad).is_none());}
+ #[test] fn ping_files_written_and_idempotent(){
+  let dir=std::env::temp_dir().join(format!("hcue-agy-test-{}",crate::unique_id()));
+  let p=prepare_ping_files(&dir).unwrap();
+  assert!(dir.join(".agents").join("agents").join("ping-min.md").is_file());
+  assert_eq!(fs::read_to_string(&p).unwrap(),SETTINGS);
+  assert_eq!(prepare_ping_files(&dir).unwrap(),p);
+  let _=fs::remove_dir_all(&dir);
+ }
  #[test] fn snapshot_roundtrip(){let p=q(0.1,0.9,Some(100));assert_eq!(decode(&encode(p)),Some(p));assert!(decode("garbage").is_none());}
 }

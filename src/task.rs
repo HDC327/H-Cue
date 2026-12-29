@@ -1,5 +1,10 @@
 //! One writer (the window thread), one cancellable worker per quota pool.
 mod runner;
+pub mod sessions;
+pub mod trace;
+pub mod diagnostics;
+mod discovery;
+use sessions::Session;
 use crate::{
     agy, atomic, prewarm,
     quota::{ProviderId, ProviderQuota},
@@ -47,6 +52,10 @@ pub struct Task {
     base: String,
     unread: bool,
     pub chain: bool,
+    pub session:String,
+    pub turn:String,
+    pub automatic:bool,
+    conflicts:u8,
     retries: u8,
     retry_at: u64,
 }
@@ -78,7 +87,7 @@ impl Task {
             "branch":self.branch,"fire_at":self.fire_at,"attempt_at":self.attempt_at,
             "status":format!("{:?}",self.status),"resume_opt_in":self.resume_opt_in,
             "base":self.base,"summary":self.summary,"unread":self.unread,"chain":self.chain,
-            "retries":self.retries,"retry_at":self.retry_at})
+            "session":self.session,"turn":self.turn,"automatic":self.automatic,"conflicts":self.conflicts,"retries":self.retries,"retry_at":self.retry_at})
     }
     fn parse(v: &Value) -> Option<Self> {
         let id = v["id"].as_str()?;
@@ -121,6 +130,10 @@ impl Task {
             summary: v["summary"].as_str()?.into(),
             unread: v["unread"].as_bool().unwrap_or(false),
             chain: v["chain"].as_bool().unwrap_or(false),
+            session:v["session"].as_str().filter(|id|sessions::valid(id)).unwrap_or_default().into(),
+            turn:v["turn"].as_str().unwrap_or_default().into(),
+            automatic:v["automatic"].as_bool().unwrap_or(false),
+            conflicts:v["conflicts"].as_u64().unwrap_or(0).min(3) as u8,
             retries: v["retries"].as_u64().unwrap_or(0).min(3) as u8,
             retry_at: v["retry_at"].as_u64().unwrap_or(0),
         })
@@ -148,6 +161,11 @@ pub struct Scheduler {
     workers: [Option<Worker>; 3],
     pub error: Option<String>,
     root: PathBuf,
+    pub since:u64,
+    consumed:Vec<String>,
+    scan:Option<(JoinHandle<R<Vec<Session>>>,Arc<AtomicBool>)>,
+    next_scan:u64,
+    pub discovery_error: Option<String>,
 }
 
 pub fn trigger(q: Option<ProviderQuota>, now: u64) -> R<u64> {
@@ -183,8 +201,11 @@ impl Scheduler {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return s,
             r => r.ok(),
         };
+        let v:Value=serde_json::from_str(raw.as_deref().unwrap_or("")).unwrap_or_default();
+        if v["version"].as_u64().unwrap_or(1)>2{s.error=Some("预约版本过新".into());return s}
+        s.since=v["auto_since"].as_u64().unwrap_or(0);
+        s.consumed=v["consumed"].as_array().into_iter().flatten().filter_map(|x|x.as_str().map(str::to_owned)).collect();
         let parse = || -> Option<Pools> {
-            let v: Value = serde_json::from_str(raw.as_deref()?).ok()?;
             let mut pools = Pools::default();
             let mut ids = std::collections::HashSet::new();
             for p in ProviderId::ALL {
@@ -201,9 +222,23 @@ impl Scheduler {
         if let Some(pools) = parse() {
             s.pools = pools;
             let mut recovered = false;
-            for t in s.pools.iter_mut().flatten().filter(|t| t.status == Running) {
-                t.fail("上次中断，请检查现场");
-                recovered = true;
+            if v["version"].is_null(){
+              let backup=root.join("tasks-state.v1.bak");
+              if !backup.exists()&&atomic(&backup,raw.as_deref().unwrap()).is_err(){s.error=Some("旧队列备份失败".into());return s}
+              recovered=true;
+            }
+            for t in s.pools.iter_mut().flatten() {
+             if t.status==Running{
+               if let Some(h)=trace::read(root,&t.id).filter(|h|trace::recent(h)["events"][0][0].as_u64().is_some_and(|a|a>=t.attempt_at)){
+                trace::attach(t,&h);
+                if h["summary"]=="已完成" || (h["summary"]=="本轮完成" && t.spec_path.is_none()){
+                 t.status=Done;t.worktree_path=None;t.unread=true;
+                }else{t.fail(trace::UNCERTAIN)}
+               }else{t.fail(trace::UNCERTAIN)}
+               recovered=true;
+             }else if t.pending()&&(t.spec_path.is_none()||t.status==Paused)&&t.session.is_empty(){
+              t.status=Paused;t.resume_opt_in=false;t.summary=trace::NEED_BIND.into();recovered=true;
+             }
             }
             if recovered {
                 let _ = s.save();
@@ -225,7 +260,7 @@ impl Scheduler {
     }
     fn save(&mut self) -> R<()> {
         self.update_reservations();
-        let mut v = json!({});
+        let mut v = json!({"version":2,"auto_since":self.since,"consumed":self.consumed});
         for p in ProviderId::ALL {
             v[p.key()] = Value::Array(self.pools[p.index()].iter().map(Task::json).collect());
         }
@@ -256,15 +291,18 @@ impl Scheduler {
         }
     }
     pub fn add(&mut self, pool: usize, path: &Path, new_spec: bool, fire_at: u64) -> R<()> {
-        if let Some(e) = &self.error {
-            return Err(e.clone());
-        }
+        if !new_spec{return Err("请选择具体对话".into())}
+        self.enqueue(pool,path,None,fire_at,false)
+    }
+    fn enqueue(&mut self,pool:usize,path:&Path,target:Option<&Session>,fire_at:u64,automatic:bool)->R<()>{
+        if let Some(e) = &self.error {return Err(e.clone())}
+        let new_spec=target.is_none();
         let (repo_root, spec_path) = runner::validate(path, new_spec)?;
         if self.pools[pool].iter().any(|t| {
             t.pending()
                 && match (&t.spec_path, &spec_path) {
                     (Some(a), Some(b)) => a == b,
-                    (None, None) => t.repo_root == repo_root,
+                    (None, None) => target.is_some_and(|s|s.id==t.session),
                     _ => false,
                 }
         }) {
@@ -284,6 +322,9 @@ impl Scheduler {
             summary: String::new(),
             unread: false,
             chain: false,
+            session:target.map(|s|s.id.clone()).unwrap_or_default(),
+            turn:target.map(|s|s.turn.clone()).unwrap_or_default(),
+            automatic,conflicts:0,
             retries: 0,
             retry_at: 0,
         });
@@ -299,7 +340,7 @@ impl Scheduler {
         pool: usize,
         row: usize,
         toggle: bool,
-        q: Option<ProviderQuota>,
+        _q: Option<ProviderQuota>,
     ) -> R<()> {
         let t = &mut self.pools[pool][row];
         if let Some(w) = &self.workers[pool] {
@@ -314,17 +355,17 @@ impl Scheduler {
             return Err(e.clone());
         }
         if t.status == Paused && toggle {
+            if t.session.is_empty()||t.summary==trace::NEED_BIND{return Err(trace::NEED_BIND.into())}
             t.resume_opt_in = !t.resume_opt_in;
+            t.automatic=false;
             if t.resume_opt_in {
-                t.fire_at = trigger(q, prewarm::now()).unwrap_or(0);
+                t.fire_at = 0;
                 t.summary = "已限流暂停".into();
                 t.retries = 0;
                 t.retry_at = 0;
             }
         } else {
-            if t.status == Paused && t.worktree_path.is_some() {
-                runner::discard(t)?;
-            }
+
             self.pools[pool].remove(row);
         }
         self.save()
@@ -347,9 +388,18 @@ impl Scheduler {
     // Only a fresh query for this exact head can authorize a launch.
     fn checked(&mut self, pool: usize, i: usize, q: R<ProviderQuota>, now: u64) {
         let t = &mut self.pools[pool][i];
+        if let Ok(v)=q{
+          if v.week_pct==0{
+           if let Some(at)=v.week_reset.filter(|x|*x>now){
+             t.fire_at=at.saturating_add(120); t.summary="等周额度恢复".into();t.retries=0;t.retry_at=0;return;
+           }
+          }
+          if t.fire_at==0&&eligible(v,false){t.fire_at=now;}
+        }
         if t.fire_at == 0 {
             if let Ok(at) = trigger(q.as_ref().ok().copied(), now) {
                 t.fire_at = at;
+                t.summary="等额度恢复".into();
                 t.retry_at = 0;
                 t.retries = 0;
                 return;
@@ -363,7 +413,7 @@ impl Scheduler {
             t.status = Running;
             t.attempt_at = now;
             t.resume_opt_in = false;
-            t.summary.clear();
+            t.summary="正在接入".into();
             let task = t.clone();
             if self.save().is_err() {
                 self.pools[pool][i].fail("未保存，未执行");
@@ -377,12 +427,18 @@ impl Scheduler {
             if let Ok(at) = trigger(q.as_ref().ok().copied(), now) {
                 t.chain = false;
                 t.fire_at = at;
+                t.summary="等额度恢复".into();
                 t.retry_at = 0;
                 t.retries = 0;
                 return;
             }
         }
+        let reason=if q.is_err(){"额度查询失败"}else if q.is_ok_and(|q|q.week_pct==0){"周额度不足"}else{"额度未回满"};
+        if !self.root.as_os_str().is_empty(){
+         if let Ok(mut tr)=trace::Trace::begin(&self.root,pool,t){let _=tr.event(reason);}
+        }
         if t.retries < 3 {
+            t.summary=format!("{}，稍后复核",reason);
             t.retries += 1;
             t.retry_at = now + 60;
         } else if t.status == Paused {
@@ -390,11 +446,6 @@ impl Scheduler {
             t.summary = "未确认回满".into();
         } else {
             // One retry budget per reset, even with multiple slots waiting.
-            let reason = if q.is_ok() {
-                "额度未回满"
-            } else {
-                "额度查询失败"
-            };
             for due in self.pools[pool]
                 .iter_mut()
                 .filter(|n| n.status == Armed && n.fire_at <= now)
@@ -406,17 +457,30 @@ impl Scheduler {
     fn finished(&mut self, pool: usize, i: usize, result: R<runner::Exit>, now: u64) {
         let list = &mut self.pools[pool];
         let t = &mut list[i];
+        let was_chain=t.chain;
         t.chain = false;
+        if let Some(h)=trace::read(&self.root,&t.id){
+            trace::attach(t,&h);
+        }
         match result {
+            Err(e) if e==trace::BUSY && t.conflicts<3=>{
+                t.chain=was_chain;t.conflicts+=1;t.retry_at=now+60;t.summary="占用，稍后复核".into();
+                if t.worktree_path.is_some(){t.status=Paused;t.resume_opt_in=true;}else{t.status=Armed;}
+            }
             Ok(runner::Exit::Limited(base)) => {
                 t.base = base;
                 t.status = Paused;
                 t.resume_opt_in = false;
                 t.fire_at = 0;
                 t.summary = "已限流暂停".into();
+                t.conflicts=0;t.retry_at=0;t.retries=0;
+                if t.session.is_empty()||t.turn.is_empty()|| !trace::read(&self.root,&t.id).is_some_and(|h|trace::recent(&h)["observed_turn"]==t.turn){t.summary=trace::NEED_BIND.into()}
+                else if pool==0 && self.since>0 && trace::read(&self.root,&t.id).is_some_and(|h|trace::recent(&h)["observed_turn"]==t.turn){
+                    t.resume_opt_in=true;t.automatic=true;
+                }
             }
             Ok(runner::Exit::Complete) => {
-                t.status = Done;
+                t.status = Done;t.summary.clear();
                 t.unread = true;
                 t.worktree_path = None;
                 if let Some(next) = list
@@ -433,7 +497,7 @@ impl Scheduler {
         }
     }
     pub fn tick(&mut self, now: u64) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_discovery(now);
         for pool in 0..3 {
             if self.workers[pool]
                 .as_ref()
@@ -452,13 +516,26 @@ impl Scheduler {
                             self.checked(pool, i, q, now)
                         }
                         Event::Quota(_) => continue,
-                        Event::Exit(r) => self.finished(pool, i, r, now),
+                        Event::Exit(r) => {
+                            self.finished(pool,i,r,now);
+                            trace::prune(&self.root,&self.pools.iter().flatten().filter(|t|t.pending()).map(|t|t.id.as_str()).collect::<Vec<_>>());
+                        }
                     }
                     if self.pools[pool][i].status != Running {
                         let _ = self.save();
                     }
                     changed = true;
                 }
+            }
+            if let Some(w)=&self.workers[pool]{
+              if let Some(t)=self.pools[pool].iter_mut().find(|t|t.id==w.id&&t.status==Running){
+               if let Some(v)=trace::read(&self.root,&w.id).filter(|v|trace::recent(v)["events"][0][0].as_u64().is_some_and(|at|at>=t.attempt_at)){
+                let label=v["summary"].as_str().unwrap_or("");
+                if matches!(label,trace::STARTED|trace::NEW_STARTED)&&t.summary!=label{
+                  trace::attach(t,&v);t.summary=label.into();changed=true;
+                }
+               }
+              }
             }
             if self.error.is_some() || self.workers[pool].is_some() {
                 continue;
@@ -469,6 +546,10 @@ impl Scheduler {
             if !t.active() || t.status == Running || now < t.fire_at.max(t.retry_at) {
                 continue;
             }
+            if self.pools.iter().enumerate().filter(|(j,_)|*j!=pool).any(|(j,items)|items.iter().any(|a|{
+             (a.status==Running||self.workers[j].as_ref().is_some_and(|w|w.id==a.id)) &&
+             ((!t.session.is_empty()&&t.session==a.session) || (a.spec_path.is_none()&&t.spec_path.is_none()&&sessions::same(&t.repo_root,&a.repo_root)))
+            })){continue}
             let chain = t.chain;
             self.spawn(pool, t.id.clone(), move |root, stop| {
                 let q = query(&root, pool, &stop);
@@ -486,6 +567,7 @@ impl Scheduler {
         changed
     }
     pub fn shutdown(&mut self) {
+        if let Some((_,stop))=self.scan.take(){stop.store(true,Ordering::Release)}
         for w in self.workers.iter().flatten() {
             w.stop()
         }

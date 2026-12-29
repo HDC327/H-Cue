@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    io::{BufRead, BufReader, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Write},
     os::windows::{io::AsRawHandle, process::CommandExt},
     process::{Command, Stdio},
     time::Instant,
@@ -10,6 +10,7 @@ use windows_sys::Win32::{
     System::{JobObjects::*, SystemInformation::GetLocalTime, Threading::CREATE_NO_WINDOW},
 };
 
+#[derive(Debug,PartialEq)]
 pub(super) enum Exit {
     Complete,
     Limited(String),
@@ -264,7 +265,7 @@ fn command(pool: usize, t: &Task, resume: bool) -> R<Command> {
         let mut c = Command::new(prewarm::executable()?);
         c.arg("exec");
         if resume {
-            c.args(["resume", "--last"]);
+            c.args(["resume", &t.session]);
         } else {
             c.args(["--sandbox", "workspace-write"]);
         }
@@ -273,7 +274,7 @@ fn command(pool: usize, t: &Task, resume: bool) -> R<Command> {
     } else {
         let mut c = Command::new(agy::executable()?);
         if resume {
-            c.arg("-c");
+            c.args(["--conversation",&t.session]);
         }
         c.args([
             "-p",
@@ -323,128 +324,119 @@ impl Job {
         }
     }
 }
-fn execute(cmd: &mut Command, log: &fs::File, stop: &AtomicBool, timeout: Duration) -> R<bool> {
-    if stop.load(Ordering::Acquire) {
-        return Err("已中止".into());
-    }
-    let job = Job::new()?;
-    let stream = || log.try_clone().map_err(|_| "日志无法写入");
-    let mut child = cmd
-        .stdout(stream()?)
-        .stderr(stream()?)
-        .spawn()
-        .map_err(|_| "无法启动 CLI")?;
-    if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } == 0 {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("无法保护子进程".into());
-    }
-    let start = Instant::now();
-    loop {
-        if let Some(s) = child.try_wait().map_err(|_| "进程状态异常")? {
-            return Ok(s.success());
-        }
-        if stop.load(Ordering::Acquire) || start.elapsed() >= timeout {
-            drop(job);
-            let _ = child.wait();
-            return Err(if stop.load(Ordering::Acquire) {
-                "已中止"
-            } else {
-                "执行超时"
-            }
-            .into());
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-}
 
-fn receipt(file: fs::File, success: bool) -> R<Exit> {
-    // stdout/stderr go straight to disk. Cap each parsed record, even without a newline.
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::with_capacity(65536);
-    let (mut done, mut limited, mut login) = (false, false, false);
-    loop {
-        let buf = reader.fill_buf().map_err(|_| "日志读取失败")?;
-        let eof = buf.is_empty();
-        let n = buf
-            .iter()
-            .position(|&x| x == b'\n')
-            .map_or(buf.len(), |n| n + 1);
-        line.extend_from_slice(&buf[..n.min(65536 - line.len())]);
-        let end = eof || buf[n - 1] == b'\n';
-        reader.consume(n);
-        if !end {
-            continue;
-        }
-        let v: Value = serde_json::from_slice(&line).unwrap_or_default();
-        let event = v["type"].as_str().or(v["event"].as_str());
-        let result = v["result"]["status"].as_str();
-        if event == Some("turn.completed") || (event == Some("result") && result == Some("SUCCESS"))
-        {
-            if v["result"]["denied_actions"]
-                .as_array()
-                .is_some_and(|a| !a.is_empty())
-            {
-                return Err("工具权限受限，请检查".into());
-            }
-            done = true;
-            limited = false;
-            login = false;
-        } else if matches!(event, Some("turn.failed" | "error" | "result")) || event.is_none() {
-            let raw = String::from_utf8_lossy(&line).to_lowercase();
-            limited |= raw.starts_with("429");
-            login |= raw.starts_with("401");
-            if matches!(event, Some("turn.failed" | "result")) {
-                done = false
-            }
-            limited |= [
-                "usage limit",
-                "usage_limit",
-                "rate limit",
-                "rate_limit",
-                "quota exceeded",
-                "quota_exceeded",
-                "resource_exhausted",
-                "resource exhausted",
-                "too many requests",
-                "http 429",
-                "status 429",
-                "code\":429",
-                "额度耗尽",
-                "限流",
-            ]
-            .iter()
-            .any(|s| raw.contains(s));
-            login |= [
-                "unauthorized",
-                "not logged in",
-                "login required",
-                "authentication",
-                "http 401",
-                "status 401",
-                "code\":401",
-                "登录已过期",
-            ]
-            .iter()
-            .any(|s| raw.contains(s));
-        }
-        line.clear();
-        if eof {
-            break;
-        }
-    }
-    if success && done {
-        Ok(Exit::Complete)
-    } else if limited {
-        Ok(Exit::Limited(String::new()))
-    } else if login {
-        Err("登录已过期".into())
-    } else if success {
-        Err("未收到完成回执".into())
-    } else {
-        Err("执行失败，请查看日志".into())
-    }
+#[derive(Default)]
+struct Receipt {
+ session:String, started:bool, done:bool, quota:bool, login:bool, occupied:bool,
+ denied:bool, transient:bool, mismatch:bool, provisioning:bool,
 }
+impl Receipt{
+ fn push(&mut self,line:&[u8],stderr:bool){
+ let raw=String::from_utf8_lossy(line);
+ if stderr {
+ self.provisioning |= raw.contains("app runtime provisioning service is unavailable");
+ self.occupied |= raw.contains("already has an active writer") && raw.contains("thread");
+ self.login |= raw.starts_with("401")||raw.contains("not logged in");
+ return
+ }
+ let Ok(v)=serde_json::from_slice::<Value>(line) else{return};
+ let event=v["type"].as_str().or_else(||v["event"].as_str()).unwrap_or("");
+ if let Some(id)=v["thread_id"].as_str().or_else(||v["conversation_id"].as_str()).or_else(||v["result"]["conversation_id"].as_str()).filter(|s|sessions::valid(s)){
+ self.mismatch|=!self.session.is_empty() && self.session!=id;
+ self.session=id.into();
+ }
+ match event {
+ "turn.started"|"step_update"=>self.started=true,
+ "turn.completed"=>{self.done=true;self.quota=false;},
+ "result" if v["result"]["status"]=="SUCCESS"=>{
+ self.denied=v["result"]["denied_actions"].as_array().is_some_and(|a|!a.is_empty());
+ self.done=true;self.quota=false;
+ }
+ "turn.failed"|"error"|"result"=>{
+ let error=if event=="result"{&v["result"]["error"]}else if v["error"].is_null(){&v["message"]}else{&v["error"]};
+ let s=error.to_string().to_lowercase();
+ self.quota|=["usagelimitexceeded","usage_limit_reached","usage limit","quota_exceeded","quota exceeded","额度耗尽"].iter().any(|k|s.contains(k));
+ self.transient|=["429","rate_limit","rate limit","resource_exhausted"].iter().any(|k|s.contains(k));
+ self.login|=s.contains("unauthorized")||s.contains("not logged in")||s.contains("401");
+ self.occupied|=s.contains("already has an active writer");
+ self.done=false;
+ }
+ _=>{}
+ }
+ }
+ fn finish(&self,success:bool)->R<Exit>{
+ if self.mismatch{return Err("回执对话不匹配".into())}
+ if self.denied{return Err("工具权限受限，请检查".into())}
+ if self.occupied&&!self.started{return Err(trace::BUSY.into())}
+ if success && self.done && !self.session.is_empty() && self.started {return Ok(Exit::Complete)}
+ if self.quota{return Ok(Exit::Limited(String::new()))}
+ if self.login{return Err("登录已过期".into())}
+ if self.transient{return Err("服务限流，待确认".into())}
+ Err(trace::UNCERTAIN.into())
+ }
+}
+// Drain both pipes concurrently, bounding the queue AND the size of each record.
+fn drain(input:impl std::io::Read+Send+'static,err:bool,tx:std::sync::mpsc::SyncSender<(bool,Vec<u8>)>){
+ thread::spawn(move||{
+ let mut reader=BufReader::new(input);
+ let mut line=Vec::new();
+ while let Ok(buf)=reader.fill_buf(){
+ if buf.is_empty(){if !line.is_empty(){let _=tx.send((err,line));}break}
+ let n=buf.iter().position(|b|*b==b'\n').map_or(buf.len(),|i|i+1);
+ let end=buf[n-1]==b'\n';
+ line.extend_from_slice(&buf[..n.min(65536-line.len())]);
+ reader.consume(n);
+ if end && tx.send((err,std::mem::take(&mut line))).is_err(){break}
+ }
+ });
+}
+fn execute(cmd:&mut Command, mut log:&fs::File,stop:&AtomicBool,timeout:Duration,mut tr:Option<&mut trace::Trace>,new:bool)->R<Exit>{
+ if stop.load(Ordering::Acquire){return Err("已中止".into())}
+ let job=Job::new()?;
+ let mut child=cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|_|"无法启动 CLI")?;
+ if unsafe{AssignProcessToJobObject(job.0,child.as_raw_handle())}==0{
+ let _=child.kill();let _=child.wait();return Err("无法保护子进程".into())
+ }
+ let(tx,rx)=std::sync::mpsc::sync_channel(6);
+ drain(child.stdout.take().unwrap(),false,tx.clone());
+ drain(child.stderr.take().unwrap(),true,tx);
+ let start=Instant::now();
+ let mut r=Receipt::default();
+ let mut code=None;
+ let mut closed=false;
+ let mut size=0;
+ while code.is_none() || !closed {
+ if stop.load(Ordering::Acquire)||start.elapsed()>=timeout{
+ drop(job);let _=child.wait();
+ return Err(if stop.load(Ordering::Acquire){"已中止"}else{"执行超时"}.into())
+ }
+ if closed{thread::sleep(Duration::from_millis(50))}else{
+ match rx.recv_timeout(Duration::from_millis(100)){
+ Ok((err,line))=>{
+ if size<4*1024*1024{
+ let _=write!(log,"{}",if err{"stderr: "}else{""});let _=log.write_all(&line);size+=line.len();
+ }
+ r.push(&line,err);
+ if let Some(tr)=tr.as_deref_mut(){
+ if !r.session.is_empty(){
+ if !tr.session.is_empty() && tr.session!=r.session {return Err("回执对话不匹配".into())}
+ if tr.session.is_empty(){tr.session=r.session.clone();tr.event("已绑定对话")?}
+ if r.started&&!tr.started{
+ tr.started=true;tr.event(if new{trace::NEW_STARTED}else{trace::STARTED})?;
+ }
+ }
+ }
+ }
+ Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>closed=true,
+ _=>{}
+ }}
+ if code.is_none(){code=child.try_wait().map_err(|_|"进程状态异常")?}
+ }
+ let code=code.unwrap();
+ if let Some(tr)=tr{tr.code(code.code().unwrap_or(-1));tr.provisioning=r.provisioning;}
+ r.finish(code.success())
+}
+#[cfg(test)]
 fn prune(dir: &Path) {
     let Ok(items) = fs::read_dir(dir) else { return };
     let mut files: Vec<_> = items
@@ -464,24 +456,33 @@ fn prune(dir: &Path) {
     }
 }
 pub(super) fn run(root: &Path, pool: usize, t: &Task, resume: bool, stop: &AtomicBool) -> R<Exit> {
+    let mut tr=trace::Trace::begin(root,pool,t)?;
+    tr.event("额度复核通过")?;
+    let out=run_attempt(root,pool,t,resume,stop,&mut tr);
+    let summary=match &out {
+     Ok(Exit::Complete) if t.spec_path.is_some()=>"已完成",
+     Ok(Exit::Complete)=>"本轮完成",
+     Ok(Exit::Limited(_))=>"已限流暂停",
+     Err(e)=>e,
+    };
+    tr.event(summary)?;
+    out
+}
+fn run_attempt(root:&Path,pool:usize,t:&Task,resume:bool,stop:&AtomicBool,tr:&mut trace::Trace)->R<Exit>{
     let dir = root.join("task-logs");
     fs::create_dir_all(&dir).map_err(|_| "无法建立日志目录")?;
     let path = dir.join(format!("{}.log", t.id));
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(&path)
         .map_err(|_| "无法写日志")?;
-    file.seek(SeekFrom::End(0)).map_err(|_| "日志异常")?;
-    writeln!(
-        file,
-        "\n[{}] pool={pool} resume={resume} branch={}",
-        t.attempt_at, t.branch
-    )
-    .map_err(|_| "日志异常")?;
-    let offset = file.stream_position().map_err(|_| "日志异常")?;
+    let mut file=file;
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::End(0)).map_err(|_|"日志异常")?;
+    writeln!(file,"\n[{}] pool={pool} resume={resume}",t.attempt_at).map_err(|_|"日志异常")?;
     let result: R<Exit> = (|| {
         if stop.load(Ordering::Acquire) {
             return Err("已中止".into());
@@ -501,17 +502,24 @@ pub(super) fn run(root: &Path, pool: usize, t: &Task, resume: bool, stop: &Atomi
             t.base.clone()
         };
         cmd.current_dir(cwd);
-        let success = execute(&mut cmd, &file, stop, TIMEOUT)?;
-        let mut input = fs::File::open(&path).map_err(|_| "无法读取回执")?;
-        input
-            .seek(SeekFrom::Start(offset))
-            .map_err(|_| "日志异常")?;
-        let exit = receipt(input, success)?;
+        if resume {
+            sessions::check(root,pool,t,cwd,stop)?;
+            tr.event("目标复核通过")?;
+        }
+        tr.event("准备发送")?;
+        let exit = execute(&mut cmd,&file,stop,TIMEOUT,Some(tr),t.spec_path.is_some())?;
         if matches!(exit, Exit::Limited(_)) {
+            if !tr.session.is_empty(){
+             if let Ok(list)=sessions::list(root,pool,Some(&tr.session),None,stop){
+              if let Some(s)=list.first().filter(|s|s.bindable()&&s.turn!=t.turn){tr.observed(&s.turn);}
+             }
+            }
             return Ok(Exit::Limited(base));
         }
+        if t.spec_path.is_none()&&tr.provisioning{return Err("运行服务异常，请核实".into())}
         if t.spec_path.is_some() {
-            finish(t, &base)?
+            tr.event("本轮完成")?;
+            finish(t, &base).map_err(|e|if tr.provisioning && e.starts_with("没有新提交"){"运行服务不可用，未提交".to_string()}else{e})?
         }
         Ok(exit)
     })();
@@ -522,7 +530,7 @@ pub(super) fn run(root: &Path, pool: usize, t: &Task, resume: bool, stop: &Atomi
     };
     let _ = writeln!(file, "\n[{}] {summary}", prewarm::now());
     drop(file);
-    prune(&dir);
+
     result
 }
 
@@ -531,46 +539,25 @@ mod tests {
     use super::*;
     #[test]
     fn error_receipts_ignore_task_content_and_bound_long_lines() {
-        let root = std::env::temp_dir().join(unique_id());
-        fs::create_dir(&root).unwrap();
-        let path = root.join("receipt");
-        let check = |text: &str, ok: bool| {
-            fs::write(&path, text).unwrap();
-            receipt(fs::File::open(&path).unwrap(), ok)
-        };
-        assert!(matches!(
-            check(
-                r#"{"type":"turn.failed","error":{"message":"usage limit"}}"#,
-                false
-            ),
-            Ok(Exit::Limited(_))
-        ));
-        assert!(matches!(
-            check(
-                r#"{"event":"result","result":{"status":"ERROR","error":"RESOURCE_EXHAUSTED"}}"#,
-                true
-            ),
-            Ok(Exit::Limited(_))
-        ));
-        assert!(check(r#"{"type":"item.completed","text":"rate limit"}"#, false).is_err());
-        assert!(matches!(check("401 Unauthorized",false),Err(s) if s=="登录已过期"));
-        assert!(check("", true).is_err());
-        assert!(check(
-            r#"{"event":"result","result":{"status":"SUCCESS","denied_actions":[{}]}}"#,
-            true
-        )
-        .is_err());
-        assert!(matches!(
-            check(
-                &format!(
-                    "{}\n{{\"type\":\"turn.completed\"}}\n",
-                    "x".repeat(2_000_000)
-                ),
-                true
-            ),
-            Ok(Exit::Complete)
-        ));
-        fs::remove_dir_all(root).unwrap();
+        let mut r=Receipt::default();
+        r.push(br#"{"type":"item.completed","text":"usage limit"}"#,false);
+        assert!(!r.quota);
+        r.push(br#"{"type":"turn.failed","error":{"message":"HTTP 429"}}"#,false);
+        assert!(r.transient&&!r.quota);
+        r.push(br#"{"type":"turn.failed","error":{"message":"usage limit"}}"#,false);
+        assert!(matches!(r.finish(false),Ok(Exit::Limited(_))));
+        let mut r=Receipt::default();
+        r.push(b"Error: thread/resume failed: thread ... already has an active writer",true);
+        assert_eq!(r.finish(false).err().unwrap(),trace::BUSY);
+        let mut r=Receipt::default();
+        r.push(br#"{"type":"turn.completed"}"#,false);
+        assert!(r.finish(true).is_err());
+        r.push(br#"{"event":"result","result":{"status":"SUCCESS","denied_actions":[{}]}}"#,false);
+        assert!(r.denied);
+        let (tx,rx)=std::sync::mpsc::sync_channel(2);
+        drain(std::io::Cursor::new(format!("{}\nok\n","x".repeat(2_000_000))),false,tx);
+        assert_eq!(rx.recv().unwrap().1.len(),65536);
+        assert_eq!(rx.recv().unwrap().1,b"ok\n");
     }
     #[test]
     fn keep_only_ten_task_logs() {
@@ -599,7 +586,7 @@ mod tests {
                 &mut cmd,
                 &file,
                 &AtomicBool::new(false),
-                Duration::from_millis(200)
+                Duration::from_millis(200),None,false
             ),
             Err("执行超时".into())
         );

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod render;
 mod native;
+mod sheet;
 
 use std::{
     cell::RefCell,
@@ -103,6 +104,8 @@ struct App {
     wake: bool,
     pulse: Option<Instant>,
     menu: Option<usize>,
+    sheet: Option<sheet::Sheet>,
+    pending_selection:Option<(task::sessions::Session,Option<String>)>,
     scroll_target: usize,
     quota: QuotaSnapshot,
     refilled_ack: bool,
@@ -173,8 +176,18 @@ impl App {
 
     unsafe fn picked(&mut self, pool:usize, new_spec:bool, selection:R<Option<std::path::PathBuf>>) {
         self.modal=false;
+        let pending=self.pending_selection.take();
         let result=selection.and_then(|path|{
             let Some(path)=path else{return Ok(None)};
+            if !new_spec{
+                if let Some((x,old))=pending{
+                    let at=if old.is_some(){0}else{task::trigger(self.quota.providers[pool].quota,prewarm::now())?};
+                    self.scheduler.bind(pool,&x,&path,at,old.as_deref())?;
+                    self.sheet=None;
+                    return Ok(Some(()))
+                }
+                self.scan_sheet(pool,self.sheet.as_ref().and_then(|s|s.binding()),Some(path));return Ok(None)
+            }
             let at=task::trigger(self.quota.providers[pool].quota,prewarm::now())?;
             self.scheduler.add(pool,&path,new_spec,at)?;
             Ok(Some(()))
@@ -193,7 +206,7 @@ impl App {
             return (self.status.clone(), self.status_accent);
         }
         if self.tab == TAB_QUOTA {
-            if let Some(e)=&self.scheduler.error {return (e.clone(),false)}
+            if let Some(e)=self.scheduler.error.as_ref().or(self.scheduler.discovery_error.as_ref()){return (e.clone(),false)}
             if self.wake != self.scheduler.active() {return ("系统防休眠设置失败".into(),false)}
             if let Hit::CopyBranch(pool, row) = self.hover {
                 if let Some(t) = self.scheduler.pools[pool].get(row) {
@@ -251,7 +264,7 @@ impl App {
             status: &status,
             status_accent,
             pools: &self.scheduler.pools,
-            menu: self.menu,
+            menu: self.menu,auto:self.scheduler.since!=0,sheet:self.sheet.as_ref(),
             quota: &self.quota,
             warm_enabled: self.warm_flags(),
             refilled_ack: self.refilled_ack,
@@ -352,6 +365,7 @@ impl App {
         if self.panel_open {
             ShowWindow(self.panel, SW_HIDE);
             self.panel_open = false;
+            self.sheet=None;
             self.menu=None;
             KillTimer(self.cap,SCROLL_TIMER);
             self.hover = Hit::None;
@@ -385,6 +399,7 @@ impl App {
     }
 
     fn panel_hit(&self, x: i32, y: i32) -> Hit {
+        if let Some(s)=&self.sheet{return s.hit(x,y)}
         let disp = if self.tab < 3 { render::displayed(&self.items, self.tab, self.scroll) } else { Vec::new() };
         render::panel_hit(x, y, self.tab, &disp, self.benefits.len(),&self.scheduler.pools,self.scroll,self.menu)
     }
@@ -420,13 +435,16 @@ impl App {
             Hit::Arm(pool)=>{
                 KillTimer(self.cap,SCROLL_TIMER);
                 self.scroll_target=self.scroll;
-                match task::trigger(self.quota.providers[pool].quota,prewarm::now()){
-                    Ok(_)=>self.menu=Some(pool),
-                    Err(e)=>self.set_status(&e,false,true),
-                }
+                self.menu=Some(pool);
                 self.redraw();
             }
+            Hit::Detail(p,i)=>{let id=self.scheduler.pools[p][i].id.clone();self.detail_sheet(p,&id);self.redraw();}
+            Hit::Sheet(n)=>{if let Err(e)=self.sheet_click(n){self.set_status(&e,false,true)} self.sync_tasks();}
+            Hit::History(p)=>{self.history_sheet(p);self.redraw();}
+            Hit::Auto(p)=>{self.auto_sheet(p);self.redraw();}
+            Hit::Pick(pool,false)=>{self.scan_sheet(pool,None,None);self.redraw();}
             Hit::Pick(pool,new_spec)=>{
+                if let Err(e)=task::trigger(self.quota.providers[pool].quota,prewarm::now()){self.set_status(&e,false,true);return}
                 self.cancel_hide();
                 self.modal=true;
                 PostMessageW(self.cap,PICK,pool,new_spec as isize);
@@ -514,6 +532,7 @@ impl App {
 
     unsafe fn refresh_quotas_selective(&mut self, manual: bool, want_codex: bool, want_agy: bool) {
         if manual {
+            self.scheduler.recheck();
             self.set_status("刷新中…", false, false);
         }
         // 只读拉取与预热开关完全解耦；若预热工作线程正在跑则跳过重复拉起
@@ -668,7 +687,7 @@ impl App {
                 let _ = self.quota.save(&self.root);
                 native::log("prewarm", &format!("connected; five_used={}; week_used={}; reset={}; next={}; sent={}; early_reset={}", o.used, o.week, o.reset, o.due, o.sent, o.early_reset));
                 if let Some(r) = o.receipt {
-                    native::log("prewarm-receipt", &format!("session={}; exit=0; turn.completed; output_tokens={}; time={}", r.id, r.output_tokens, at));
+                    native::log("prewarm-receipt", &format!("session={}; exit=0; turn.completed; input_tokens={}; cached_input_tokens={}; output_tokens={}; time={}", r.id, r.input_tokens, r.cached_input_tokens, r.output_tokens, at));
                 }
                 self.schedule_warm(o.due.saturating_sub(at).max(1));
             }
@@ -748,8 +767,8 @@ impl App {
                         self.refilled_ack = false;
                     }
                     native::log("agy", &format!("{} connected; five_left={:.4}; week_left={:.4}; reset={:?}; due={}; sent={}", agy::NAMES[i], o.left, o.week, o.reset, o.due, o.receipt.is_some()));
-                    if let Some((id, tokens)) = o.receipt {
-                        native::log("agy-receipt", &format!("{} session={}; exit=0; SUCCESS; output_tokens={}; time={}", agy::NAMES[i], id, tokens, at));
+                    if let Some(r) = o.receipt {
+                        native::log("agy-receipt", &format!("{} session={}; exit=0; SUCCESS; input_tokens={}; cache_read_tokens={}; output_tokens={}; thinking_tokens={}; time={}", agy::NAMES[i], r.id, r.input_tokens, r.cache_read_tokens, r.output_tokens, r.thinking_tokens, at));
                     }
                 }
                 Err(e) => {
@@ -813,6 +832,7 @@ impl App {
     }
 
     unsafe fn wheel(&mut self, w: WPARAM) {
+        if self.sheet.is_some(){return}
         let delta = ((w >> 16) as u16 as i16) as i32;
         if self.tab==TAB_QUOTA {
             self.menu=None;
@@ -934,7 +954,8 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
                             }
                         }
                         TASK_TIMER => {
-                            if a.scheduler.tick(prewarm::now()) || a.wake!=a.scheduler.active() {
+                            let sheet_changed=a.poll_sheet();
+                            if a.scheduler.tick(prewarm::now()) || sheet_changed || a.wake!=a.scheduler.active() {
                                 a.sync_tasks();
                             }
                         }
@@ -1048,7 +1069,7 @@ unsafe fn render_diagnostics(out_dir: &std::path::Path) -> R<String> {
             busy: false,
             status,
             status_accent: tab == 0,
-            pools:&Default::default(), menu:None, quota: &mock_snap,
+            pools:&Default::default(), menu:None, auto:false,sheet:None,quota: &mock_snap,
             warm_enabled: [true, true, false],
             refilled_ack: false,
             now,
@@ -1073,7 +1094,7 @@ unsafe fn render_diagnostics(out_dir: &std::path::Path) -> R<String> {
         busy: false,
         status: "刚刚更新",
         status_accent: true,
-        pools:&Default::default(), menu:None, quota: &err_snap,
+        pools:&Default::default(), menu:None, auto:false,sheet:None,quota: &err_snap,
         warm_enabled: [true, true, false],
         refilled_ack: false,
         now,
@@ -1146,7 +1167,7 @@ unsafe fn live_quota_probe(out_path: &std::path::Path) -> R<String> {
         busy: false,
         status: "刚刚更新",
         status_accent: true,
-        pools:&Default::default(), menu:None, quota: &snap,
+        pools:&Default::default(), menu:None, auto:false,sheet:None,quota: &snap,
         warm_enabled: [false, false, false],
         refilled_ack: false,
         now,
@@ -1159,6 +1180,7 @@ unsafe fn live_quota_probe(out_path: &std::path::Path) -> R<String> {
 fn main() {
     unsafe {
         let args: Vec<_> = std::env::args().collect();
+        if let Some(code)=task::diagnostics::entry(&bank::root(),&args){std::process::exit(code)}
         #[cfg(feature = "diagnostics")]
         if let Some(idx) = args.iter().position(|a| a == "--render-diagnostics") {
             let dir = args.get(idx + 1).map(std::path::PathBuf::from).unwrap_or_else(bank::root);
@@ -1236,7 +1258,7 @@ fn main() {
         let ole=windows_sys::Win32::System::Ole::OleInitialize(null());
         let a = App {
             scheduler:task::Scheduler::load(&root),
-            wake:false,pulse:None,menu:None,scroll_target:0,
+            wake:false,pulse:None,menu:None,sheet:None,pending_selection:None,scroll_target:0,
             cap, panel,
             items: prompts,
             benefits: BUILTIN_BENEFITS.to_vec(),

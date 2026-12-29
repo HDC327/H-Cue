@@ -67,6 +67,10 @@ pub enum Hit {
     Pick(usize, bool),
     TaskAction(usize, usize, bool),
     CopyBranch(usize, usize),
+    Detail(usize, usize),
+    Auto(usize),
+    History(usize),
+    Sheet(usize),
     Action,
 }
 
@@ -101,7 +105,7 @@ fn card_y(i: usize, pools: &Pools, scroll: usize) -> i32 {
 }
 fn menu_y(i: usize, pools: &Pools, scroll: usize) -> i32 {
     let y = card_y(i, pools, scroll);
-    if y + 116 <= content(pools).min(MAX_BODY) { y + 40 } else { y - 66 }
+    if y + 182 <= content(pools).min(MAX_BODY) { y + 40 } else { y - 132 }
 }
 #[cfg(test)]
 fn hit(x:i32,y:i32,tab:usize,display:&[usize],benefits_len:usize)->Hit {
@@ -112,7 +116,9 @@ pub fn panel_hit(x: i32, y: i32, tab: usize, display: &[usize], benefits_len: us
     let h = panel_height(tab, display.len(), benefits_len) + extra(tab,pools);
     if let Some(i)=menu {
         let dy=y-HEADER-menu_y(i,pools,scroll);
-        return if (192..414).contains(&x) && (4..68).contains(&dy) {Hit::Pick(i,dy<36)} else {Hit::None}
+        return if (192..414).contains(&x) && (4..132).contains(&dy) {
+            [Hit::Pick(i,true),Hit::Pick(i,false),Hit::Auto(i),Hit::History(i)][((dy-4)/32) as usize]
+        } else { Hit::None }
     }
     let footer = h - FOOTER;
     if x >= ACTION_X && x < ACTION_X + ACTION_W && y >= ACTION_Y && y < ACTION_Y + ACTION_H {
@@ -138,6 +144,7 @@ pub fn panel_hit(x: i32, y: i32, tab: usize, display: &[usize], benefits_len: us
                         if t.status==Status::Paused && (322..388).contains(&x) {return Hit::TaskAction(i,row,true)}
                         if x>=if t.status==Status::Paused {388} else {370} {return Hit::TaskAction(i,row,false)}
                         if t.status==Status::Done && !t.branch.is_empty() {return Hit::CopyBranch(i,row)}
+                        return Hit::Detail(i,row)
                     }
                 }
                 if x >= WARM_BTN_X && x < WARM_BTN_X + WARM_BTN_W && y >= btn_y && y < btn_y + WARM_BTN_H {
@@ -417,6 +424,8 @@ pub struct PanelData<'a> {
     pub status_accent: bool,
     pub pools: &'a Pools,
     pub menu: Option<usize>,
+    pub auto: bool,
+    pub sheet: Option<&'a crate::sheet::Sheet>,
     pub quota: &'a QuotaSnapshot,
     pub warm_enabled: [bool; 3],
     pub refilled_ack: bool,
@@ -573,13 +582,14 @@ pub unsafe fn panel(data: &PanelData<'_>, weekday_fn: fn(u64) -> String) -> Resu
         draw_quota_body(&mut body,data,weekday_fn);
         if let Some(i)=data.menu {
             let y=menu_y(i,data.pools,data.scroll);
-            body.round(190,y,226,72,9.,BORDER);
-            body.round(191,y+1,224,70,8.,0x21242b);
-            for (j,label) in ["新任务  ·  选 .md，临时副桌","续跑卡住任务  ·  选项目，原位接续"].iter().enumerate(){
+            body.round(190,y,226,136,9.,BORDER);
+            body.round(191,y+1,224,134,8.,0x21242b);
+            let auto=if i!=0{"自动续跑  ·  暂不支持"}else if data.auto{"自动续跑  ·  已开启"}else{"自动续跑  ·  关"};
+            for (j,label) in ["新任务  ·  选择 .md","续跑对话  ·  最近会话",auto,"最近记录"].iter().enumerate(){
                 let top=y+4+j as i32*32;
-                let over=data.hover==Hit::Pick(i,j==0);
+                let over=data.hover==[Hit::Pick(i,true),Hit::Pick(i,false),Hit::Auto(i),Hit::History(i)][j];
                 if over {body.round(194,top,218,32,6.,HOVER)}
-                body.round(203,top+13,6,6,3.,if j==0{CYAN}else{AMBER});
+                body.round(203,top+13,6,6,3.,match j{0=>CYAN,1=>AMBER,2 if i==0 && data.auto=>GREEN,_=>MUTED});
                 body.text(label,217,top,193,32,12,false,TEXT,false);
             }
         }
@@ -588,6 +598,10 @@ pub unsafe fn panel(data: &PanelData<'_>, weekday_fn: fn(u64) -> String) -> Resu
             let thumb=(body.h*body.h/content(data.pools)).max(20);
             let y=(body.h-thumb)*data.scroll.min(max) as i32/max as i32;
             body.round(W-7,y,3,thumb,1.5,0x526071);
+        }
+        if let Some(sheet)=data.sheet{
+            body.pixels().fill(0xff000000|PANEL);
+            sheet.draw(&mut body,data.hover);
         }
         for (row,src) in body.pixels().chunks_exact(W as usize).enumerate(){
             let off=(HEADER as usize + row)*W as usize;
@@ -782,11 +796,11 @@ unsafe fn draw_task(s:&mut Surface,t:&Task,y:i32,p:usize,row:usize,waiting:bool,
     use Status::*;
     let over=hover==Hit::TaskAction(p,row,false);
     let (bg,color,label,action)=match t.status {
-        Armed=>(0x2b2f39,0x8b9cff,if waiting || t.chain {"顺延待发"}else{"回满+2m"},"取消"),
-        Running=>(0x2b3146,0x8b9cff,if t.spec_path.is_some(){"副桌执行中"}else{"原位续跑中"},"中止"),
-        Paused=>(0x35322d,AMBER,if t.resume_opt_in{"回满+2m 续跑"}else{&t.summary},"×"),
+        Armed=>(0x2b2f39,0x8b9cff,if waiting || t.chain && t.summary.is_empty() {"顺延待发"}else{t.label()},"取消"),
+        Running=>(0x2b3146,0x8b9cff,t.label(),"中止"),
+        Paused=>(0x35322d,AMBER,t.label(),"×"),
         Done=>(if hover==Hit::CopyBranch(p,row){0x304248}else{0x28363b},CYAN,
-               if t.branch.is_empty(){"已续跑完成"}else{"已完成"},"清除"),
+               t.label(),"清除"),
         Failed=>(0x382b30,RED,t.summary.as_str(),"清除"),
     };
     s.round(22,y,392,23,5.,bg);

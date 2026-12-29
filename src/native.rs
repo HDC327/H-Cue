@@ -163,6 +163,19 @@ pub unsafe fn open_benefit_target(target: &str) -> R<bool> {
     Ok(false)
 }
 
+pub fn local_time(unix:u64)->String{
+    if unix==0{return "待复核".into()}
+    let n=unix.saturating_add(11644473600).saturating_mul(10000000);
+    let f=FILETIME{dwLowDateTime:n as u32,dwHighDateTime:(n>>32) as u32};
+    unsafe{
+        let mut local=zeroed();let mut s:SYSTEMTIME=zeroed();
+        if FileTimeToLocalFileTime(&f,&mut local)!=0&&FileTimeToSystemTime(&local,&mut s)!=0{
+            return format!("{:02}/{:02} {:02}:{:02}:{:02}",s.wMonth,s.wDay,s.wHour,s.wMinute,s.wSecond)
+        }
+    }
+    "时间未知".into()
+}
+
 /// 将 Unix 秒时间戳换算为本地时区的「周X重置」文案
 pub fn local_weekday_reset(unix_secs: u64) -> String {
     unsafe {
@@ -231,7 +244,7 @@ pub unsafe fn pick_task(owner: HWND, new_spec: bool) -> R<Option<PathBuf>> {
             return if CommDlgExtendedError() == 0 { Ok(None) } else { Err("无法打开文件选择框".into()) };
         }
     } else {
-        let title = wide("选择要原位续跑的项目目录");
+        let title = wide("选择对话对应的工作目录");
         let info = BROWSEINFOW { hwndOwner: owner, lpszTitle: title.as_ptr(),
             ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX | BIF_NONEWFOLDERBUTTON,
             ..zeroed() };
