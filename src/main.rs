@@ -176,21 +176,47 @@ impl App {
     unsafe fn picked(&mut self, pool:usize, new_spec:bool, selection:R<Option<std::path::PathBuf>>) {
         self.modal=false;
         let result=selection.and_then(|path|{
-            let Some(path)=path else{return Ok(())};
+            let Some(path)=path else{return Ok(false)};
             if !new_spec{
                 self.scan_sheet(pool,self.sheet.as_ref().and_then(|s|s.binding()),Some(path));
-                return Ok(())
+                return Ok(true)
             }
             let (repo, spec) = task::Scheduler::validate_spec_path(&path)?;
             self.model_sheet(pool, sheet::DraftTarget::NewSpec { repo, spec });
-            Ok(())
+            Ok(true)
         });
-        if let Err(e) = result {
-            self.set_status(&e,false,true);
-        }
-        self.sync_tasks();
-        if self.sheet.is_none() {
-            self.schedule_hide();
+        match result {
+            Ok(true) => {
+                native::log("pick", &format!("pool={pool}; new_spec={new_spec}; opened_sheet=true"));
+                self.cancel_hide();
+                if !self.panel_open {
+                    self.panel_open = true;
+                }
+                self.sync_tasks();
+                native::show_top(self.panel);
+            }
+            Ok(false) => {
+                native::log("pick", &format!("pool={pool}; new_spec={new_spec}; cancelled"));
+                self.sync_tasks();
+                if self.sheet.is_none() {
+                    self.schedule_hide();
+                }
+            }
+            Err(e) => {
+                native::log("pick-error", &format!("pool={pool}; new_spec={new_spec}; err={e}"));
+                if new_spec {
+                    self.pick_error_sheet(pool, &e);
+                    self.cancel_hide();
+                    if !self.panel_open {
+                        self.panel_open = true;
+                    }
+                    self.sync_tasks();
+                    native::show_top(self.panel);
+                } else {
+                    self.set_status(&e,false,true);
+                    self.sync_tasks();
+                }
+            }
         }
     }
 
@@ -291,6 +317,9 @@ impl App {
             native::log("cover", &format!("{mode:?}"));
         }
         let bar_hidden = self.bar.bottom.min(screen.bottom) - self.bar.top.max(screen.top) < 15;
+        if self.modal {
+            return;
+        }
         if bar_hidden || mode == CoverMode::Fullscreen {
             self.hide();
             ShowWindow(self.cap, SW_HIDE);
@@ -368,7 +397,7 @@ impl App {
     }
 
     unsafe fn schedule_hide(&mut self) {
-        if self.panel_open && !self.modal {
+        if self.panel_open && !self.modal && self.sheet.is_none() {
             self.hide_start = Some(Instant::now());
             SetTimer(self.cap, HIDE, 350, None);
         }
@@ -436,7 +465,11 @@ impl App {
             Hit::Auto(p)=>{self.auto_sheet(p);self.redraw();}
             Hit::Pick(pool,false)=>{self.scan_sheet(pool,None,None);self.redraw();}
             Hit::Pick(pool,new_spec)=>{
-                if let Err(e)=task::trigger(self.quota.providers[pool].quota,prewarm::now()){self.set_status(&e,false,true);return}
+                if let Err(e)=task::trigger(self.quota.providers[pool].quota,prewarm::now()){
+                    self.set_status(&e,false,true);
+                    self.redraw();
+                    return
+                }
                 self.cancel_hide();
                 self.modal=true;
                 PostMessageW(self.cap,PICK,pool,new_spec as isize);
@@ -938,7 +971,9 @@ unsafe extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT 
                             let inside_cap = native::contains(native::rect(a.cap), q);
                             let inside_panel = a.panel_open && native::contains(native::rect(a.panel), q);
                             let elapsed = a.hide_start.map(|x| x.elapsed().as_millis() as u64).unwrap_or(350);
-                            if bank::should_hide(elapsed, inside_cap, inside_panel, a.modal) {
+                            if a.sheet.is_some() {
+                                a.cancel_hide();
+                            } else if bank::should_hide(elapsed, inside_cap, inside_panel, a.modal) {
                                 a.hide();
                                 a.ensure_cap();
                             } else if inside_cap || inside_panel || a.modal {

@@ -54,6 +54,7 @@ pub enum Act {
     BackToDraft,
     ReloadModels,
     ConfirmDraft,
+    RepickSpec,
     Retry(String),
     Copy(String),
     Log(String),
@@ -395,6 +396,20 @@ impl App {
         self.sheet = Some(s);
     }
 
+    pub fn pick_error_sheet(&mut self, p: usize, reason: &str) {
+        let mut s = Sheet::new(p, "无法预约该文档", reason);
+        let detail = if reason.contains("Git") {
+            "新任务会在独立临时分支中执行，请选择 Git 仓库目录里的 .md 文档。"
+        } else {
+            "请确认选择的是有效的 .md 任务文档，且所在目录可访问。"
+        };
+        let [l1, l2] = render::preview_lines(detail, |line| line.chars().count() <= 27);
+        s.row(&l1, &l2, Act::None);
+        s.button("重新选择 .md", Act::RepickSpec);
+        s.button("关闭", Act::Close);
+        self.sheet = Some(s);
+    }
+
     pub fn model_sheet(&mut self, p: usize, target: DraftTarget) {
         let mut s = Sheet::new(p, "预约确认", "正在读取可用模型…");
         let root = self.root.clone();
@@ -640,6 +655,12 @@ impl App {
                 if let Some(target) = s.draft.as_ref().map(|d| d.target.clone()) {
                     self.model_sheet(p, target);
                 }
+            }
+            Act::RepickSpec => {
+                self.sheet = None;
+                self.cancel_hide();
+                self.modal = true;
+                PostMessageW(self.cap, PICK, p, 1);
             }
             Act::ConfirmDraft => {
                 let (target, model, effort) = {
