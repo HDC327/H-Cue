@@ -54,12 +54,12 @@ FEATURE_REGISTRY: dict[str, dict[str, Any]] = {
     "F12": {"name": "三家额度看板与配速预警", "cases": ["DIAG-01", "GUI-09", "UNIT-02"], "manual": []},
     "F13": {"name": "顶部单行智能路由建议", "cases": ["DIAG-01", "UNIT-02"], "manual": []},
     "F14": {"name": "只读刷新与独立预热开关", "cases": ["GUI-04", "UNIT-04"], "manual": ["MANUAL-07"]},
-    "F15": {"name": "「+ 预约」四项功能菜单", "cases": ["GUI-05"], "manual": []},
-    "F16": {"name": "新任务 .md 预约、副桌执行与分支复制", "cases": ["GUI-07", "UNIT-05"], "manual": ["LIVE-01"]},
-    "F17": {"name": "手动「续跑对话」与旧任务重绑", "cases": ["UNIT-05"], "manual": ["LIVE-02"]},
+    "F15": {"name": "「+ 预约」精简功能菜单", "cases": ["GUI-05", "UNIT-03"], "manual": []},
+    "F16": {"name": "新任务 .md 预约、选模型/思考强度与分支复制", "cases": ["GUI-07", "GUI-11", "UNIT-05"], "manual": ["LIVE-01"]},
+    "F17": {"name": "Codex 7 天续跑列表与选模型确认", "cases": ["GUI-06", "UNIT-05"], "manual": ["LIVE-02"]},
     "F18": {"name": "自动续跑开关与自动发现", "cases": ["GUI-05", "UNIT-06"], "manual": []},
     "F19": {"name": "队列行操作、多行滚动与防休眠锁", "cases": ["GUI-03", "UNIT-05", "UNIT-06"], "manual": []},
-    "F20": {"name": "任务详情抽屉与最近记录", "cases": ["GUI-06", "GUI-08"], "manual": []},
+    "F20": {"name": "任务详情抽屉与排障复制", "cases": ["GUI-06", "GUI-08"], "manual": []},
     "F21": {"name": "面向 Agent 的 CLI 与 MCP 只读排障", "cases": ["CLI-01", "MCP-01"], "manual": []},
 }
 
@@ -779,9 +779,13 @@ def run_layer_cli_mcp(exe: pathlib.Path, results: list[CheckResult], out_dir: pa
 # ---------------------------------------------------------------------------
 # Layer 4: 真机隔离 GUI 启动、操作、截图与状态核对
 # ---------------------------------------------------------------------------
-def start_isolated_gui(run_exe: pathlib.Path, cwd: pathlib.Path) -> tuple[subprocess.Popen[bytes], int, int]:
+def start_isolated_gui(
+    run_exe: pathlib.Path,
+    cwd: pathlib.Path,
+    extra_args: list[str] | None = None,
+) -> tuple[subprocess.Popen[bytes], int, int]:
     proc = subprocess.Popen(
-        [str(run_exe), "--isolated-diagnostics", "--show"],
+        [str(run_exe), "--isolated-diagnostics", "--show", *(extra_args or [])],
         cwd=str(cwd),
         creationflags=0x08000000,  # CREATE_NO_WINDOW
     )
@@ -900,13 +904,20 @@ def run_layer_gui(exe: pathlib.Path, results: list[CheckResult], out_dir: pathli
                     f"Claude 预热开关 agy-enabled.txt 实测变更 0 → {val_on} → {val_off}",
                 ))
 
-                # GUI-05: 「+ 预约」四项菜单 + 自动续跑说明页 + 开关持久化
+                # GUI-05: 「+ 预约」精简菜单（Codex 3 项无最近记录、Gemini 仅 1 项 .md）+ 自动续跑开关持久化
                 t0 = time.perf_counter()
                 ensure_panel_visible(cap_hwnd, panel_hwnd)
                 send_panel_msg(panel_hwnd, 308, 126, WM_LBUTTONUP, delay=0.22)
-                p4 = gui_dir / "04-quota-menu.png"
+                p4 = gui_dir / "04-quota-menu-codex.png"
                 capture_window_png(panel_hwnd, p4)
-                # 点击菜单第 3 项：自动续跑 · 关 (x=300, y=226)
+                # 关闭 Codex 菜单后，点 Gemini 卡片「+ 预约」(y = 56 + 10 + 36 + 92 + 3*24 + 10 + 14 = 290)
+                send_panel_msg(panel_hwnd, 60, 126, WM_LBUTTONUP, delay=0.12)
+                send_panel_msg(panel_hwnd, 308, 290, WM_LBUTTONUP, delay=0.22)
+                p4b = gui_dir / "04b-quota-menu-gemini.png"
+                capture_window_png(panel_hwnd, p4b)
+                send_panel_msg(panel_hwnd, 60, 126, WM_LBUTTONUP, delay=0.12)
+                # 重新打开 Codex 菜单 -> 点击第 3 项：自动续跑 · 关 (x=300, y=226)
+                send_panel_msg(panel_hwnd, 308, 126, WM_LBUTTONUP, delay=0.18)
                 send_panel_msg(panel_hwnd, 300, 226, WM_LBUTTONUP, delay=0.22)
                 p5 = gui_dir / "05-sheet-auto.png"
                 capture_window_png(panel_hwnd, p5)
@@ -922,21 +933,29 @@ def run_layer_gui(exe: pathlib.Path, results: list[CheckResult], out_dir: pathli
                 state_off = json.loads((work / "tasks-state.json").read_text(encoding="utf-8"))
                 assert state_off["auto_since"] == 0, f"关闭自动续跑未持久化: {state_off['auto_since']}"
                 results.append(CheckResult(
-                    "GUI-05", "gui", "real", "「+ 预约」四项菜单与自动续跑开关全流程实测", True,
+                    "GUI-05", "gui", "real", "「+ 预约」精简菜单（Codex 3项/AGY 1项）与自动续跑开关全流程实测", True,
                     int((time.perf_counter() - t0) * 1000),
-                    f"菜单与说明抽屉已截图，tasks-state.json auto_since 实测 0 → {state_on['auto_since']} → 0",
-                    [str(p4), str(p5)],
+                    f"Codex 3项菜单与 Gemini 单项 .md 菜单已截屏，auto_since 实测 0 → {state_on['auto_since']} → 0",
+                    [str(p4), str(p4b), str(p5)],
                 ))
 
-                # GUI-06: 最近记录抽屉 + 占用冲突详情页 + 「复制排查信息」剪贴板验证
+                # GUI-06: Codex 最近 7 天无编号续跑列表 + 动态模型确认抽屉 + 占用冲突详情页复制排查信息
                 t0 = time.perf_counter()
                 ensure_panel_visible(cap_hwnd, panel_hwnd)
                 send_panel_msg(panel_hwnd, 308, 126, WM_LBUTTONUP, delay=0.18)
-                # 菜单第 4 项：最近记录 (x=300, y=258)
-                send_panel_msg(panel_hwnd, 300, 258, WM_LBUTTONUP, delay=0.22)
-                p6 = gui_dir / "06-sheet-history.png"
-                capture_window_png(panel_hwnd, p6)
-                # 返回主视图 (x=380, y=80)
+                # 点击 Codex 菜单第 2 项：续跑对话 · 最近 7 天 (x=300, y=194)
+                send_panel_msg(panel_hwnd, 300, 194, WM_LBUTTONUP, delay=2.2)
+                p6a = gui_dir / "06a-sheet-resume-7d.png"
+                capture_window_png(panel_hwnd, p6a)
+                # 点击列表第 1 条会话进入 Codex 模型与思考强度确认页 (x=200, y=140)
+                send_panel_msg(panel_hwnd, 200, 140, WM_LBUTTONUP, delay=2.2)
+                p6b = gui_dir / "06b-sheet-codex-model.png"
+                capture_window_png(panel_hwnd, p6b)
+                # 点开「模型」列表页截屏后返回 (x=200, y=140 -> 返回 x=380, y=80 -> 关闭 x=380, y=80)
+                send_panel_msg(panel_hwnd, 200, 140, WM_LBUTTONUP, delay=0.25)
+                p6c = gui_dir / "06c-sheet-codex-model-list.png"
+                capture_window_png(panel_hwnd, p6c)
+                send_panel_msg(panel_hwnd, 380, 80, WM_LBUTTONUP, delay=0.18)
                 send_panel_msg(panel_hwnd, 380, 80, WM_LBUTTONUP, delay=0.2)
                 # 点击 Codex #2 占用冲突任务行 (x=200, y=230)
                 send_panel_msg(panel_hwnd, 200, 230, WM_LBUTTONUP, delay=0.22)
@@ -952,10 +971,10 @@ def run_layer_gui(exe: pathlib.Path, results: list[CheckResult], out_dir: pathli
                 # 返回额度页
                 send_panel_msg(panel_hwnd, 380, 80, WM_LBUTTONUP, delay=0.2)
                 results.append(CheckResult(
-                    "GUI-06", "gui", "real", "最近记录、占用冲突详情页与「复制排查信息」实测", True,
+                    "GUI-06", "gui", "real", "Codex 7天无编号续跑列表、动态选模型页与详情复制排查信息实测", True,
                     int((time.perf_counter() - t0) * 1000),
-                    f"剪贴板成功写入脱敏诊断包（{len(diag_clip)} 字），包含任务号 {meta['conflict_id']}、状态与建议",
-                    [str(p6), str(p7)],
+                    f"已截屏真实 7 天续跑列表与 Codex 模型选单，脱敏诊断包（{len(diag_clip)} 字）写入剪贴板",
+                    [str(p6a), str(p6b), str(p6c), str(p7)],
                 ))
 
                 # GUI-07: 点击已完成新任务行 -> 剪贴板写入完整分支名
@@ -1052,6 +1071,81 @@ def run_layer_gui(exe: pathlib.Path, results: list[CheckResult], out_dir: pathli
             int((time.perf_counter() - t0) * 1000),
             "空队列实机窗口精确为 436×436px，无额外常驻面板",
             [str(p9)],
+        ))
+
+        # 场景 C (GUI-11): Gemini & Claude 新任务 .md 动态拉取真实可用模型、切换模型/思考强度并确认落盘实测
+        t0 = time.perf_counter()
+        artifacts_11: list[str] = []
+        picked_summary: list[str] = []
+        with tempfile.TemporaryDirectory(prefix="hcue-acc-model-", ignore_cleanup_errors=True) as td:
+            work = pathlib.Path(td)
+            run_exe = shutil.copy2(exe, work / "promptbox_rust.exe")
+            shutil.copy2(PROMPTS_PATH, work / "PROMPTS.md")
+            (work / "capsule-x.txt").write_text("360", encoding="utf-8")
+            (work / "prewarm-enabled.txt").write_text("0", encoding="utf-8")
+            (work / "agy-enabled.txt").write_text("0", encoding="utf-8")
+            repo = work / "sample-repo"
+            repo.mkdir()
+            run_cmd(["git", "init", "-q"], cwd=repo)
+            spec_md = repo / "feature-plan.md"
+            spec_md.write_text("# 预约测试任务\n只做隔离菜单与模型落盘验证。\n", encoding="utf-8")
+            now = int(time.time())
+            (work / "quota-snapshot.json").write_text(
+                json.dumps(
+                    {
+                        "updated_at": now,
+                        "providers": [
+                            {"id": "codex", "quota": {"five_pct": 80, "five_reset": now + 9000, "week_pct": 70, "week_reset": now + 400000}, "error": None, "refilled": False, "updated_at": now},
+                            {"id": "gemini", "quota": {"five_pct": 85, "five_reset": now + 9000, "week_pct": 90, "week_reset": now + 400000}, "error": None, "refilled": False, "updated_at": now},
+                            {"id": "claude", "quota": {"five_pct": 85, "five_reset": now + 9000, "week_pct": 90, "week_reset": now + 400000}, "error": None, "refilled": False, "updated_at": now},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for pool_idx, pool_key, prefix in [(1, "gemini", "gemini-"), (2, "claude", "claude-")]:
+                proc, cap_hwnd, panel_hwnd = start_isolated_gui(
+                    run_exe, work, ["--open-model-sheet", str(pool_idx), str(spec_md)]
+                )
+                try:
+                    ensure_panel_visible(cap_hwnd, panel_hwnd)
+                    # 等待 agy models 真实动态拉取完成（典型 2~5s）
+                    time.sleep(5.5)
+                    p_confirm = gui_dir / f"10-{pool_key}-model-confirm.png"
+                    capture_window_png(panel_hwnd, p_confirm)
+                    artifacts_11.append(str(p_confirm))
+                    # 点击行 1「模型」进入模型选择列表并截屏
+                    send_panel_msg(panel_hwnd, 200, 140, WM_LBUTTONUP, delay=0.25)
+                    p_models = gui_dir / f"11-{pool_key}-model-list.png"
+                    capture_window_png(panel_hwnd, p_models)
+                    artifacts_11.append(str(p_models))
+                    # 选中第 1 个模型返回确认页 (x=200, y=140)
+                    send_panel_msg(panel_hwnd, 200, 140, WM_LBUTTONUP, delay=0.22)
+                    # 点击行 2「思考强度」进入思考强度列表并截屏
+                    send_panel_msg(panel_hwnd, 200, 182, WM_LBUTTONUP, delay=0.25)
+                    p_efforts = gui_dir / f"12-{pool_key}-effort-list.png"
+                    capture_window_png(panel_hwnd, p_efforts)
+                    artifacts_11.append(str(p_efforts))
+                    # 选中第 2 个思考强度（如 Medium/High）返回确认页 (x=200, y=182)
+                    send_panel_msg(panel_hwnd, 200, 182, WM_LBUTTONUP, delay=0.22)
+                    # 点击底部按钮 0「确认预约」(x=80, y=356) 真实入队落盘
+                    send_panel_msg(panel_hwnd, 80, 356, WM_LBUTTONUP, delay=0.35)
+                finally:
+                    stop_isolated_gui(proc, cap_hwnd)
+                    time.sleep(0.25)
+                st = json.loads((work / "tasks-state.json").read_text(encoding="utf-8"))
+                tasks = st.get(pool_key, [])
+                assert len(tasks) == 1, f"{pool_key} 确认预约未落盘: {st}"
+                chosen_model = tasks[0]["model"]
+                chosen_effort = tasks[0]["effort"]
+                assert chosen_model.startswith(prefix), f"{pool_key} 模型 ID 异常: {chosen_model}"
+                assert st["model_prefs"][pool_idx]["model"] == chosen_model, f"{pool_key} 模型偏好未持久化: {st['model_prefs']}"
+                picked_summary.append(f"{pool_key}={chosen_model}({chosen_effort})")
+        results.append(CheckResult(
+            "GUI-11", "gui", "real", "Gemini / Claude 新任务动态拉取模型、切换思考强度与确认落盘实测", True,
+            int((time.perf_counter() - t0) * 1000),
+            "真机动态拉取并落盘: " + ", ".join(picked_summary),
+            artifacts_11,
         ))
     except Exception as exc:
         results.append(CheckResult("GUI-ERR", "gui", "real", "真机隔离 GUI 验收中断", False, 0, str(exc)))

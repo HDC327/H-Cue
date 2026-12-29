@@ -1,9 +1,11 @@
 //! One writer (the window thread), one cancellable worker per quota pool.
 mod runner;
+pub mod models;
 pub mod sessions;
 pub mod trace;
 pub mod diagnostics;
 mod discovery;
+use models::ModelPref;
 use sessions::Session;
 use crate::{
     agy, atomic, prewarm,
@@ -54,6 +56,9 @@ pub struct Task {
     pub chain: bool,
     pub session:String,
     pub turn:String,
+    pub title:String,
+    pub model:String,
+    pub effort:String,
     pub automatic:bool,
     conflicts:u8,
     retries: u8,
@@ -87,7 +92,7 @@ impl Task {
             "branch":self.branch,"fire_at":self.fire_at,"attempt_at":self.attempt_at,
             "status":format!("{:?}",self.status),"resume_opt_in":self.resume_opt_in,
             "base":self.base,"summary":self.summary,"unread":self.unread,"chain":self.chain,
-            "session":self.session,"turn":self.turn,"automatic":self.automatic,"conflicts":self.conflicts,"retries":self.retries,"retry_at":self.retry_at})
+            "session":self.session,"turn":self.turn,"title":self.title,"model":self.model,"effort":self.effort,"automatic":self.automatic,"conflicts":self.conflicts,"retries":self.retries,"retry_at":self.retry_at})
     }
     fn parse(v: &Value) -> Option<Self> {
         let id = v["id"].as_str()?;
@@ -132,6 +137,9 @@ impl Task {
             chain: v["chain"].as_bool().unwrap_or(false),
             session:v["session"].as_str().filter(|id|sessions::valid(id)).unwrap_or_default().into(),
             turn:v["turn"].as_str().unwrap_or_default().into(),
+            title:v["title"].as_str().unwrap_or_default().into(),
+            model:v["model"].as_str().unwrap_or_default().into(),
+            effort:v["effort"].as_str().unwrap_or_default().into(),
             automatic:v["automatic"].as_bool().unwrap_or(false),
             conflicts:v["conflicts"].as_u64().unwrap_or(0).min(3) as u8,
             retries: v["retries"].as_u64().unwrap_or(0).min(3) as u8,
@@ -158,6 +166,7 @@ impl Worker {
 #[derive(Default)]
 pub struct Scheduler {
     pub pools: Pools,
+    pub prefs: [ModelPref; 3],
     workers: [Option<Worker>; 3],
     pub error: Option<String>,
     root: PathBuf,
@@ -204,6 +213,11 @@ impl Scheduler {
         let v:Value=serde_json::from_str(raw.as_deref().unwrap_or("")).unwrap_or_default();
         if v["version"].as_u64().unwrap_or(1)>2{s.error=Some("预约版本过新".into());return s}
         s.since=v["auto_since"].as_u64().unwrap_or(0);
+        if let Some(arr) = v["model_prefs"].as_array() {
+            for (i, item) in arr.iter().take(3).enumerate() {
+                s.prefs[i] = ModelPref::parse(item);
+            }
+        }
         s.consumed=v["consumed"].as_array().into_iter().flatten().filter_map(|x|x.as_str().map(str::to_owned)).collect();
         let parse = || -> Option<Pools> {
             let mut pools = Pools::default();
@@ -260,7 +274,12 @@ impl Scheduler {
     }
     fn save(&mut self) -> R<()> {
         self.update_reservations();
-        let mut v = json!({"version":2,"auto_since":self.since,"consumed":self.consumed});
+        let mut v = json!({
+            "version": 2,
+            "auto_since": self.since,
+            "consumed": self.consumed,
+            "model_prefs": self.prefs.iter().map(ModelPref::json).collect::<Vec<_>>(),
+        });
         for p in ProviderId::ALL {
             v[p.key()] = Value::Array(self.pools[p.index()].iter().map(Task::json).collect());
         }
@@ -291,12 +310,30 @@ impl Scheduler {
         }
     }
     pub fn add(&mut self, pool: usize, path: &Path, new_spec: bool, fire_at: u64) -> R<()> {
-        if !new_spec{return Err("请选择具体对话".into())}
-        self.enqueue(pool,path,None,fire_at,false)
+        self.add_with_model(pool, path, new_spec, fire_at, "", "")
     }
-    fn enqueue(&mut self,pool:usize,path:&Path,target:Option<&Session>,fire_at:u64,automatic:bool)->R<()>{
+    pub fn add_with_model(
+        &mut self,
+        pool: usize,
+        path: &Path,
+        new_spec: bool,
+        fire_at: u64,
+        model: &str,
+        effort: &str,
+    ) -> R<()> {
+        if !new_spec{return Err("请选择具体对话".into())}
+        self.enqueue(pool,path,None,fire_at,false,model,effort)
+    }
+    pub fn validate_spec_path(path: &Path) -> R<(PathBuf, PathBuf)> {
+        let (repo, spec) = runner::validate(path, true)?;
+        Ok((repo, spec.ok_or("请选择 .md 任务文档")?))
+    }
+    fn enqueue(&mut self,pool:usize,path:&Path,target:Option<&Session>,fire_at:u64,automatic:bool,model:&str,effort:&str)->R<()>{
         if let Some(e) = &self.error {return Err(e.clone())}
         let new_spec=target.is_none();
+        if pool != 0 && model.trim().is_empty() {
+            return Err("请先选择执行模型".into());
+        }
         let (repo_root, spec_path) = runner::validate(path, new_spec)?;
         if self.pools[pool].iter().any(|t| {
             t.pending()
@@ -307,6 +344,13 @@ impl Scheduler {
                 }
         }) {
             return Err("这个任务已经在队列里了".into());
+        }
+        let prev_pref = self.prefs[pool].clone();
+        if !automatic && !model.trim().is_empty() {
+            self.prefs[pool] = ModelPref {
+                model: model.trim().to_string(),
+                effort: effort.trim().to_string(),
+            };
         }
         self.pools[pool].push(Task {
             id: unique_id(),
@@ -324,12 +368,16 @@ impl Scheduler {
             chain: false,
             session:target.map(|s|s.id.clone()).unwrap_or_default(),
             turn:target.map(|s|s.turn.clone()).unwrap_or_default(),
+            title:target.map(|s|s.title.clone()).unwrap_or_default(),
+            model:model.trim().to_string(),
+            effort:effort.trim().to_string(),
             automatic,conflicts:0,
             retries: 0,
             retry_at: 0,
         });
         if let Err(e) = self.save() {
             self.pools[pool].pop();
+            self.prefs[pool] = prev_pref;
             self.update_reservations();
             return Err(e);
         }

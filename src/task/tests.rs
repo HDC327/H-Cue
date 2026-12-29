@@ -161,7 +161,7 @@ fn auto_discovery_respects_since_dedup_filters_and_disable() {
     let mut s = Scheduler::load(&root);
     s.auto(true, 1000).unwrap();
     let mk = |id: &str, turn: &str, cwd: PathBuf, at: u64, state: &'static str| sessions::Session {
-        id: id.into(), turn: turn.into(), cwd, at, state, modified: String::new(),
+        id: id.into(), turn: turn.into(), cwd, at, state, modified: String::new(), title: "测试会话标题".into(),
     };
     let good_id = "01a2bf57-20f0-75c0-ba14-26065a08f73c";
     let good_turn = "01a2bf57-244c-7bb2-bfc0-5f2bc0cd20a2";
@@ -193,12 +193,22 @@ fn auto_discovery_respects_since_dedup_filters_and_disable() {
     let next_turn = "01a2bf57-244c-7bb2-bfc0-5f2bc0cd20a4";
     assert!(s.discover(vec![mk(next_id, next_turn, repo.clone(), 1070, sessions::LIMITED)], 1080));
     let manual = mk("01a2bf57-20f0-75c0-ba14-26065a08f73f", "01a2bf57-244c-7bb2-bfc0-5f2bc0cd20a5", repo.clone(), 1075, "本轮已结束");
-    s.bind(0, &manual, &repo, 2000, None).unwrap();
+    s.bind(0, &manual, &repo, 2000, None, "gpt-6.3-astra", "high").unwrap();
     assert_eq!(s.pools[0].len(), 2);
+    assert_eq!(s.pools[0][1].model, "gpt-6.3-astra");
+    assert_eq!(s.pools[0][1].effort, "high");
+    assert_eq!(s.pools[0][1].title, "测试会话标题");
+    assert_eq!(s.prefs[0].model, "gpt-6.3-astra");
+    assert_eq!(s.prefs[0].effort, "high");
     s.auto(false, 1090).unwrap();
     assert_eq!(s.since, 0);
     assert_eq!(s.pools[0].len(), 1);
     assert!(!s.pools[0][0].automatic);
+    let reloaded = Scheduler::load(&root);
+    assert_eq!(reloaded.prefs[0].model, "gpt-6.3-astra");
+    assert_eq!(reloaded.prefs[0].effort, "high");
+    assert_eq!(reloaded.pools[0][0].model, "gpt-6.3-astra");
+    assert_eq!(reloaded.pools[0][0].effort, "high");
     let _ = fs::remove_dir_all(root);
 }
 
@@ -290,7 +300,7 @@ fn live_md(pool:usize,chain:bool){
  let before=git(&["status","--short"]);
  let mut s=Scheduler::load(&d);
  let now=prewarm::now();
- s.add(pool,&spec,true,now+60).unwrap();
+ s.add_with_model(pool,&spec,true,now+60, if pool==0{"gpt-6.3-astra"}else{"gemini-4-neon-medium"}, if pool==0{"low"}else{"Medium"}).unwrap();
  s.pools[pool][0].chain=chain;
  println!("pool={pool} chain={chain}");
  println!("dir={} token={token} scheduled={} due={}",d.display(),now,now+60);

@@ -105,7 +105,6 @@ struct App {
     pulse: Option<Instant>,
     menu: Option<usize>,
     sheet: Option<sheet::Sheet>,
-    pending_selection:Option<(task::sessions::Session,Option<String>)>,
     scroll_target: usize,
     quota: QuotaSnapshot,
     refilled_ack: bool,
@@ -176,29 +175,23 @@ impl App {
 
     unsafe fn picked(&mut self, pool:usize, new_spec:bool, selection:R<Option<std::path::PathBuf>>) {
         self.modal=false;
-        let pending=self.pending_selection.take();
         let result=selection.and_then(|path|{
-            let Some(path)=path else{return Ok(None)};
+            let Some(path)=path else{return Ok(())};
             if !new_spec{
-                if let Some((x,old))=pending{
-                    let at=if old.is_some(){0}else{task::trigger(self.quota.providers[pool].quota,prewarm::now())?};
-                    self.scheduler.bind(pool,&x,&path,at,old.as_deref())?;
-                    self.sheet=None;
-                    return Ok(Some(()))
-                }
-                self.scan_sheet(pool,self.sheet.as_ref().and_then(|s|s.binding()),Some(path));return Ok(None)
+                self.scan_sheet(pool,self.sheet.as_ref().and_then(|s|s.binding()),Some(path));
+                return Ok(())
             }
-            let at=task::trigger(self.quota.providers[pool].quota,prewarm::now())?;
-            self.scheduler.add(pool,&path,new_spec,at)?;
-            Ok(Some(()))
+            let (repo, spec) = task::Scheduler::validate_spec_path(&path)?;
+            self.model_sheet(pool, sheet::DraftTarget::NewSpec { repo, spec });
+            Ok(())
         });
-        match result {
-            Ok(Some(()))=>self.set_status("已预约，回满 2 分钟后执行",true,true),
-            Ok(None)=>{},
-            Err(e)=>self.set_status(&e,false,true),
+        if let Err(e) = result {
+            self.set_status(&e,false,true);
         }
         self.sync_tasks();
-        self.schedule_hide();
+        if self.sheet.is_none() {
+            self.schedule_hide();
+        }
     }
 
     fn header_status(&self) -> (String, bool) {
@@ -440,7 +433,6 @@ impl App {
             }
             Hit::Detail(p,i)=>{let id=self.scheduler.pools[p][i].id.clone();self.detail_sheet(p,&id);self.redraw();}
             Hit::Sheet(n)=>{if let Err(e)=self.sheet_click(n){self.set_status(&e,false,true)} self.sync_tasks();}
-            Hit::History(p)=>{self.history_sheet(p);self.redraw();}
             Hit::Auto(p)=>{self.auto_sheet(p);self.redraw();}
             Hit::Pick(pool,false)=>{self.scan_sheet(pool,None,None);self.redraw();}
             Hit::Pick(pool,new_spec)=>{
@@ -1258,7 +1250,7 @@ fn main() {
         let ole=windows_sys::Win32::System::Ole::OleInitialize(null());
         let a = App {
             scheduler:task::Scheduler::load(&root),
-            wake:false,pulse:None,menu:None,sheet:None,pending_selection:None,scroll_target:0,
+            wake:false,pulse:None,menu:None,sheet:None,scroll_target:0,
             cap, panel,
             items: prompts,
             benefits: BUILTIN_BENEFITS.to_vec(),
@@ -1313,6 +1305,15 @@ fn main() {
             // 启动时对未开启预热的一侧执行只读查询，避免与立即触发的预热线程重复拉起同一 CLI
             a.refresh_quotas_selective(false, !a.warm_enabled, a.agy_mask != 3);
             a.schedule_refresh_timer();
+            #[cfg(feature = "diagnostics")]
+            if let Some(idx) = args.iter().position(|x| x == "--open-model-sheet") {
+                if let (Some(pool), Some(spec)) = (args.get(idx + 1).and_then(|s| s.parse::<usize>().ok()).filter(|&p| p < 3), args.get(idx + 2)) {
+                    if let Ok((repo, spec_path)) = task::Scheduler::validate_spec_path(std::path::Path::new(spec)) {
+                        a.tab = TAB_QUOTA;
+                        a.model_sheet(pool, sheet::DraftTarget::NewSpec { repo, spec: spec_path });
+                    }
+                }
+            }
             if args.iter().any(|x| x == "--show") { a.open(); }
         });
 

@@ -69,7 +69,6 @@ pub enum Hit {
     CopyBranch(usize, usize),
     Detail(usize, usize),
     Auto(usize),
-    History(usize),
     Sheet(usize),
     Action,
 }
@@ -103,9 +102,16 @@ fn card_y(i: usize, pools: &Pools, scroll: usize) -> i32 {
     10 + QUOTA_ROUTER_H + QUOTA_CARD_H * i as i32 +
         SLOT * pools[..i].iter().map(|p|p.len() as i32).sum::<i32>() - scroll as i32
 }
+fn menu_count(pool: usize) -> usize {
+    if pool == 0 { 3 } else { 1 }
+}
+fn menu_height(pool: usize) -> i32 {
+    8 + menu_count(pool) as i32 * 32
+}
 fn menu_y(i: usize, pools: &Pools, scroll: usize) -> i32 {
     let y = card_y(i, pools, scroll);
-    if y + 182 <= content(pools).min(MAX_BODY) { y + 40 } else { y - 132 }
+    let mh = menu_height(i);
+    if y + 40 + mh + 6 <= content(pools).min(MAX_BODY) { y + 40 } else { (y - mh + 4).max(4) }
 }
 #[cfg(test)]
 fn hit(x:i32,y:i32,tab:usize,display:&[usize],benefits_len:usize)->Hit {
@@ -116,8 +122,14 @@ pub fn panel_hit(x: i32, y: i32, tab: usize, display: &[usize], benefits_len: us
     let h = panel_height(tab, display.len(), benefits_len) + extra(tab,pools);
     if let Some(i)=menu {
         let dy=y-HEADER-menu_y(i,pools,scroll);
-        return if (192..414).contains(&x) && (4..132).contains(&dy) {
-            [Hit::Pick(i,true),Hit::Pick(i,false),Hit::Auto(i),Hit::History(i)][((dy-4)/32) as usize]
+        let count = menu_count(i) as i32;
+        return if (192..414).contains(&x) && (4..4 + count * 32).contains(&dy) {
+            let idx = ((dy - 4) / 32) as usize;
+            if i == 0 {
+                [Hit::Pick(0, true), Hit::Pick(0, false), Hit::Auto(0)][idx]
+            } else {
+                Hit::Pick(i, true)
+            }
         } else { Hit::None }
     }
     let footer = h - FOOTER;
@@ -582,15 +594,23 @@ pub unsafe fn panel(data: &PanelData<'_>, weekday_fn: fn(u64) -> String) -> Resu
         draw_quota_body(&mut body,data,weekday_fn);
         if let Some(i)=data.menu {
             let y=menu_y(i,data.pools,data.scroll);
-            body.round(190,y,226,136,9.,BORDER);
-            body.round(191,y+1,224,134,8.,0x21242b);
-            let auto=if i!=0{"自动续跑  ·  暂不支持"}else if data.auto{"自动续跑  ·  已开启"}else{"自动续跑  ·  关"};
-            for (j,label) in ["新任务  ·  选择 .md","续跑对话  ·  最近会话",auto,"最近记录"].iter().enumerate(){
-                let top=y+4+j as i32*32;
-                let over=data.hover==[Hit::Pick(i,true),Hit::Pick(i,false),Hit::Auto(i),Hit::History(i)][j];
-                if over {body.round(194,top,218,32,6.,HOVER)}
-                body.round(203,top+13,6,6,3.,match j{0=>CYAN,1=>AMBER,2 if i==0 && data.auto=>GREEN,_=>MUTED});
-                body.text(label,217,top,193,32,12,false,TEXT,false);
+            let mh=menu_height(i);
+            body.round(190,y,226,mh,9.,BORDER);
+            body.round(191,y+1,224,mh-2,8.,0x21242b);
+            if i == 0 {
+                let auto=if data.auto{"自动续跑  ·  已开启"}else{"自动续跑  ·  关"};
+                for (j,label) in ["新任务  ·  选择 .md","续跑对话  ·  最近 7 天",auto].iter().enumerate(){
+                    let top=y+4+j as i32*32;
+                    let over=data.hover==[Hit::Pick(0,true),Hit::Pick(0,false),Hit::Auto(0)][j];
+                    if over {body.round(194,top,218,32,6.,HOVER)}
+                    body.round(203,top+13,6,6,3.,match j{0=>CYAN,1=>AMBER,_ if data.auto=>GREEN,_=>MUTED});
+                    body.text(label,217,top,193,32,12,false,TEXT,false);
+                }
+            } else {
+                let top=y+4;
+                if data.hover==Hit::Pick(i,true) {body.round(194,top,218,32,6.,HOVER)}
+                body.round(203,top+13,6,6,3.,CYAN);
+                body.text("新任务  ·  选择 .md",217,top,193,32,12,false,TEXT,false);
             }
         }
         let max=max_scroll(data.pools);
@@ -731,6 +751,23 @@ mod layout_tests {
         for i in 0..3 {
             let cy = list_top + (i as i32) * QUOTA_CARD_H + 24;
             assert_eq!(hit(WARM_BTN_X + 20, cy, TAB_QUOTA, &[], 6), Hit::WarmToggle(i));
+        }
+    }
+
+    #[test]
+    fn quota_menu_is_three_items_for_codex_and_one_item_for_agy() {
+        let pools = Pools::default();
+        // Codex pool menu: 3 items (no history)
+        let y0 = HEADER + menu_y(0, &pools, 0);
+        assert_eq!(panel_hit(260, y0 + 16, TAB_QUOTA, &[], 6, &pools, 0, Some(0)), Hit::Pick(0, true));
+        assert_eq!(panel_hit(260, y0 + 48, TAB_QUOTA, &[], 6, &pools, 0, Some(0)), Hit::Pick(0, false));
+        assert_eq!(panel_hit(260, y0 + 80, TAB_QUOTA, &[], 6, &pools, 0, Some(0)), Hit::Auto(0));
+        assert_eq!(panel_hit(260, y0 + 112, TAB_QUOTA, &[], 6, &pools, 0, Some(0)), Hit::None);
+        // Gemini & Claude pool menus: only 1 item ("新任务 · 选择 .md")
+        for p in [1usize, 2usize] {
+            let yp = HEADER + menu_y(p, &pools, 0);
+            assert_eq!(panel_hit(260, yp + 16, TAB_QUOTA, &[], 6, &pools, 0, Some(p)), Hit::Pick(p, true));
+            assert_eq!(panel_hit(260, yp + 48, TAB_QUOTA, &[], 6, &pools, 0, Some(p)), Hit::None);
         }
     }
 

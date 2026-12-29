@@ -18,7 +18,7 @@ impl Scheduler {
  self.save()
  }
  pub fn recheck(&mut self){self.next_scan=0}
- pub fn bind(&mut self,pool:usize,s:&Session,dir:&Path,at:u64,old:Option<&str>)->R<()>{
+ pub fn bind(&mut self,pool:usize,s:&Session,dir:&Path,at:u64,old:Option<&str>,model:&str,effort:&str)->R<()>{
  if self.error.is_some(){return Err("预约不可写".into())}
  if !s.bindable()||!sessions::valid(&s.id)||s.turn.is_empty(){return Err("对话状态待确认".into())}
  if pool==0&&!sessions::same(&s.cwd,dir){return Err("对话目录不一致".into())}
@@ -26,10 +26,12 @@ impl Scheduler {
  if let Some(id)=old{
  let t=self.pools[pool].iter_mut().find(|t|t.id==id&&t.status==Paused).ok_or("任务已变化")?;
  if !sessions::same(dir,t.worktree_path.as_ref().unwrap_or(&t.repo_root)){return Err("必须选择原工作目录".into())}
- t.session=s.id.clone();t.turn=s.turn.clone();t.summary="已绑定，请开启续跑".into();t.resume_opt_in=false;t.automatic=false;
+ t.session=s.id.clone();t.turn=s.turn.clone();t.title=s.title.clone();
+ if !model.trim().is_empty(){t.model=model.trim().to_string();t.effort=effort.trim().to_string();}
+ t.summary="已绑定，请开启续跑".into();t.resume_opt_in=false;t.automatic=false;
  return self.save()
  }
- self.enqueue(pool,dir,Some(s),at,false)
+ self.enqueue(pool,dir,Some(s),at,false,model,effort)
  }
  pub fn retry(&mut self,pool:usize,id:&str)->R<()>{
  if self.error.is_some(){return Err("预约不可写".into())}
@@ -60,7 +62,9 @@ impl Scheduler {
  if self.consumed.len()>2048{self.consumed.remove(0);}
  if skip {let _=self.save();continue}
  // Store the decision in the same atomic write as the new queue entry.
- if self.enqueue(0,&s.cwd,Some(&s),0,true).is_err(){self.discovery_error=Some("中断项目无法预约".into());let _=self.save();}
+ let pref_model = self.prefs[0].model.clone();
+ let pref_effort = self.prefs[0].effort.clone();
+ if self.enqueue(0,&s.cwd,Some(&s),0,true,&pref_model,&pref_effort).is_err(){self.discovery_error=Some("中断项目无法预约".into());let _=self.save();}
  changed=true;
  }
  changed

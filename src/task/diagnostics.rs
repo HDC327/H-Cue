@@ -36,7 +36,7 @@ pub fn query(root:&Path,name:&str,args:&Value)->R<Value>{
  if t.status==Running{
  label=trace::read(root,&t.id).filter(|h|trace::recent(h)["events"][0][0].as_u64().is_some_and(|a|a>=t.attempt_at)).and_then(|v|v["summary"].as_str().map(str::to_owned)).unwrap_or(trace::UNCERTAIN.into());
  }
- tasks.push(json!({"task":t.id,"pool":p.index(),"session":t.session,"status":label,"due":t.fire_at,"attempt":t.attempt_at}));
+ tasks.push(json!({"task":t.id,"pool":p.index(),"session":t.session,"status":label,"due":t.fire_at,"attempt":t.attempt_at,"model":t.model,"effort":t.effort}));
  }
  }
  let recent:Vec<_>=trace::history(root).iter().filter(|v|!args["pool"].is_u64()||v["pool"]==pool).take(limit).map(|v|json!({"task":v["task"],"pool":v["pool"],"updated":v["updated"],"summary":v["summary"],"attempt":trace::recent(v)["id"]})).collect();

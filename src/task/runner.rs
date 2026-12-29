@@ -265,22 +265,40 @@ fn command(pool: usize, t: &Task, resume: bool) -> R<Command> {
         let mut c = Command::new(prewarm::executable()?);
         c.arg("exec");
         if resume {
-            c.args(["resume", &t.session]);
+            c.arg("resume");
+            if !t.model.is_empty() {
+                c.args(["-m", &t.model]);
+            }
+            if !t.effort.is_empty() {
+                c.args(["-c", &format!("model_reasoning_effort=\"{}\"", t.effort)]);
+            }
+            c.args(["--json", &t.session, &prompt]);
         } else {
             c.args(["--sandbox", "workspace-write"]);
+            if !t.model.is_empty() {
+                c.args(["-m", &t.model]);
+            }
+            if !t.effort.is_empty() {
+                c.args(["-c", &format!("model_reasoning_effort=\"{}\"", t.effort)]);
+            }
+            c.args(["--json", &prompt]);
         }
-        c.args(["--json", &prompt]);
         c
     } else {
+        if t.model.trim().is_empty() {
+            return Err("未选择执行模型，请重新预约".into());
+        }
         let mut c = Command::new(agy::executable()?);
         if resume {
-            c.args(["--conversation",&t.session]);
+            c.args(["--conversation", &t.session]);
+        } else {
+            c.args(["--mode", "auto"]);
         }
         c.args([
             "-p",
             &prompt,
             "--model",
-            agy::MODELS[pool - 1],
+            &t.model,
             "--output-format",
             "stream-json",
             "--settings",
@@ -619,5 +637,35 @@ mod tests {
             assert!(commit_manifest(&root, &task).is_err(), "{f}");
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn command_uses_user_selected_model_and_never_falls_back_to_prewarm_model() {
+        let mut t = super::super::tests::example("1");
+        t.spec_path = Some(t.repo_root.join("spec.md"));
+        assert!(command(1, &t, false).is_err());
+        t.model = "gemini-4-neon-high".into();
+        if agy::executable().is_ok() {
+            let cmd = command(1, &t, false).unwrap();
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(args.windows(2).any(|w| w == ["--model", "gemini-4-neon-high"]));
+            assert!(args.windows(2).any(|w| w == ["--mode", "auto"]));
+            assert!(!args.iter().any(|a| a == agy::MODELS[0]));
+        }
+        t.model = "gpt-6.3-astra".into();
+        t.effort = "xhigh".into();
+        t.session = "01a2bf57-20f0-75c0-ba14-26065a08f73c".into();
+        if prewarm::executable().is_ok() {
+            let cmd = command(0, &t, false).unwrap();
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(args.windows(2).any(|w| w == ["-m", "gpt-6.3-astra"]));
+            assert!(args.windows(2).any(|w| w == ["-c", "model_reasoning_effort=\"xhigh\""]));
+            let rcmd = command(0, &t, true).unwrap();
+            let rargs: Vec<_> = rcmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert_eq!(rargs[0], "exec");
+            assert_eq!(rargs[1], "resume");
+            assert!(rargs.windows(2).any(|w| w == ["-m", "gpt-6.3-astra"]));
+            assert!(rargs.windows(2).any(|w| w == ["-c", "model_reasoning_effort=\"xhigh\""]));
+        }
     }
 }
