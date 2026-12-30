@@ -1,5 +1,32 @@
 use std::{collections::HashSet, fs, io::{Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+pub(crate) fn hide_console(cmd: &mut Command) -> &mut Command {
+    cmd.creation_flags(0x08000000)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn hide_console(cmd: &mut Command) -> &mut Command {
+    cmd
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
 
 pub const STAGES: [&str; 3] = ["需求", "优化", "验收"];
 pub const TABS: [&str; 5] = ["需求", "优化", "验收", "额度", "权益"];
@@ -240,8 +267,14 @@ fn source(root: &Path) -> R<String> {
     repo_endpoint(&repo)
 }
 
+#[cfg(windows)]
 fn gh_executable() -> PathBuf {
     std::env::var_os("ProgramFiles").map(PathBuf::from).map(|p| p.join("GitHub CLI").join("gh.exe")).filter(|p| p.is_file()).unwrap_or_else(|| "gh.exe".into())
+}
+
+#[cfg(not(windows))]
+fn gh_executable() -> PathBuf {
+    PathBuf::from("gh")
 }
 
 fn drain(mut stream: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
@@ -251,9 +284,12 @@ fn drain(mut stream: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> 
 // Read-only raw Markdown; no token or local profile is included in the request body.
 pub fn get_remote(root: &Path) -> R<String> {
     let endpoint = source(root)?;
-    let mut child = Command::new(gh_executable()).args(["api", "--method", "GET", "-H", "Accept: application/vnd.github.raw+json", &endpoint])
-        .env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").creation_flags(0x08000000)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|_| "请先安装 GitHub CLI".to_owned())?;
+    let mut cmd = Command::new(gh_executable());
+    cmd.args(["api", "--method", "GET", "-H", "Accept: application/vnd.github.raw+json", &endpoint])
+        .env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    hide_console(&mut cmd);
+    let mut child = cmd.spawn().map_err(|_| "请先安装 GitHub CLI".to_owned())?;
     let out = drain(child.stdout.take().ok_or("Git 无输出")?);
     let err = drain(child.stderr.take().ok_or("Git 无错误输出")?);
     let start = Instant::now();
@@ -281,4 +317,6 @@ mod tests;
 pub mod quota;
 pub mod prewarm;
 pub mod agy;
+pub mod proxy;
+#[cfg(windows)]
 pub mod task;

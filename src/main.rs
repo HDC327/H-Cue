@@ -1,7 +1,25 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[cfg(windows)]
 mod render;
+#[cfg(windows)]
 mod native;
+#[cfg(windows)]
 mod sheet;
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("H-Cue GUI 仅支持 Windows，请改用 `hcue-prewarm`（如 `hcue-prewarm ui` 或 `hcue-prewarm probe`）。");
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
+fn main() {
+    win_app::main();
+}
+
+#[cfg(windows)]
+mod win_app {
+use super::{native, render, sheet};
 
 use std::{
     cell::RefCell,
@@ -1204,7 +1222,7 @@ unsafe fn live_quota_probe(out_path: &std::path::Path) -> R<String> {
     Ok(lines.join(" | "))
 }
 
-fn main() {
+pub(super) fn main() {
     unsafe {
         let args: Vec<_> = std::env::args().collect();
         if let Some(code)=task::diagnostics::entry(&bank::root(),&args){std::process::exit(code)}
@@ -1388,4 +1406,5 @@ fn main() {
         ReleaseMutex(mutex);
         CloseHandle(mutex);
     }
+}
 }

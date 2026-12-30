@@ -2,7 +2,6 @@
 use crate::{atomic, prewarm, quota::{self, ProviderQuota}, R};
 use serde_json::Value;
 use std::{fs,io::{BufRead,BufReader},path::{Path,PathBuf},process::{Child,Command,Stdio},sync::{mpsc,atomic::{AtomicBool,Ordering}},thread,time::{Duration,Instant}};
-use std::os::windows::process::CommandExt;
 const PATROL:u64=1800;
 const WINDOW:u64=18000;
 pub(crate) const MODELS:[&str;2]=["gemini-helium-low","claude-sonnet-5-5-low"];
@@ -74,16 +73,49 @@ fn receipt(v:&Value)->Option<Receipt>{
   thinking_tokens:u["thinking_tokens"].as_u64().unwrap_or(0),
  })
 }
+#[cfg(windows)]
 pub(crate) fn executable()->R<PathBuf>{
  if let Some(base)=std::env::var_os("LOCALAPPDATA"){let p=PathBuf::from(base).join("agy/bin/agy.exe");if p.is_file(){return Ok(p)}}
  if let Some(paths)=std::env::var_os("PATH"){for p in std::env::split_paths(&paths){let exe=p.join("agy.exe");if exe.is_file(){return Ok(exe)}}}
  Err("未找到 Antigravity 官方 CLI".into())
 }
+#[cfg(not(windows))]
+pub(crate) fn executable()->R<PathBuf>{
+ if let Some(custom)=std::env::var_os("HCUE_AGY_BIN"){
+  let p=PathBuf::from(custom);
+  if crate::is_executable_file(&p){return Ok(p)}
+ }
+ if let Some(paths)=std::env::var_os("PATH"){
+  for p in std::env::split_paths(&paths){
+   let exe=p.join("agy");
+   if crate::is_executable_file(&exe){return Ok(exe)}
+  }
+ }
+ let mut fallbacks=Vec::new();
+ if let Some(home)=std::env::var_os("HOME"){
+  let h=PathBuf::from(home);
+  fallbacks.push(h.join(".local/bin/agy"));
+  fallbacks.push(h.join(".agy/bin/agy"));
+ }
+ fallbacks.push(PathBuf::from("/usr/local/bin/agy"));
+ fallbacks.push(PathBuf::from("/opt/homebrew/bin/agy"));
+ for p in fallbacks{if crate::is_executable_file(&p){return Ok(p)}}
+ Err("未找到 Antigravity 官方 CLI".into())
+}
+pub fn executable_path()->R<PathBuf>{executable()}
+#[cfg(windows)]
+fn is_reserved(pool:usize)->bool{crate::task::reserved(pool)}
+#[cfg(not(windows))]
+fn is_reserved(_pool:usize)->bool{false}
 struct Owned(Child);
 impl Drop for Owned{fn drop(&mut self){if self.0.try_wait().ok().flatten().is_none(){let _=self.0.kill();let _=self.0.wait();}}}
 pub(crate) fn cli(exe:&Path,work:&Path,args:&[&str],timeout:u64,stop:&AtomicBool,stream:bool)->R<String>{
  if stop.load(Ordering::Acquire){return Err("已取消".into())}
- let mut child=Owned(Command::new(exe).args(args).current_dir(work).creation_flags(0x08000000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"AGY 无法启动")?);
+ let mut cmd=Command::new(exe);
+ cmd.args(args).current_dir(work).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+ crate::hide_console(&mut cmd);
+ crate::proxy::apply_child_env(&mut cmd);
+ let mut child=Owned(cmd.spawn().map_err(|_|"AGY 无法启动")?);
  let (tx,rx)=mpsc::channel();let out=child.0.stdout.take().ok_or("AGY 无输出")?;
  thread::spawn(move||{for l in BufReader::new(out).lines().map_while(Result::ok){if tx.send(l).is_err(){break}}});
  let start=Instant::now();let mut output=String::new();let mut done=false;
@@ -151,6 +183,12 @@ pub fn probe(root:&Path)->R<String>{
  let exe=executable()?;let q=query(&exe,root,&AtomicBool::new(false))?; if q.iter().any(|p|p.is_none()){return Err("AGY 未返回完整双额度池".into())}
  Ok(q.iter().enumerate().map(|(i,p)|match p{Some(p)=>format!("{} 5h={:.3}% week={:.3}% reset={:?}",NAMES[i],p.five.left*100.,p.week.left*100.,p.five.reset),None=>format!("{} unavailable",NAMES[i])}).collect::<Vec<_>>().join("; "))
 }
+pub fn ping_once(work:&Path,pool_idx:usize,stop:&AtomicBool)->R<Receipt>{
+ if pool_idx>=MODELS.len(){return Err("无效的 AGY 额度池索引".into())}
+ let exe=executable()?;
+ fs::create_dir_all(work).map_err(|_|"无法创建 AGY 预热测试目录")?;
+ ping(&exe,work,pool_idx,stop)
+}
 fn run_one(root:&Path,work:&Path,exe:&Path,i:usize,q:Pool,stop:&AtomicBool)->R<Outcome>{
  let at=prewarm::now();
  let state=root.join(format!("agy-{}-observed.txt",i));let last=root.join(format!("agy-{}-last.txt",i));
@@ -158,7 +196,7 @@ fn run_one(root:&Path,work:&Path,exe:&Path,i:usize,q:Pool,stop:&AtomicBool)->R<O
  let previous=read_last(&last)?;
  let due=decide(q,at,previous,old).ok_or("AGY 额度时间缺失或过期")?;
  if old!=Some(q){atomic(&state,&encode(q))?}
- let due=if due<=at && crate::task::reserved(i+1){at+60}else{due};
+ let due=if due<=at && is_reserved(i+1){at+60}else{due};
  let receipt=if due<=at{
   if stop.load(Ordering::Acquire){return Err("已关闭预热".into())}
   atomic(&last,&at.to_string())?; // persist before sending; uncertain response cannot resend
