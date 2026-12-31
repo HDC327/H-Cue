@@ -1,0 +1,1087 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>H-Cue 自动预热</title>
+<style>
+  :root {
+    --bg: #14171E;
+    --panel: #252830;
+    --subcard: #2B2F39;
+    --border: #3F4550;
+    --line: #333842;
+    --text: #F5F6F9;
+    --muted: #9FA9B8;
+    --dim: #737E91;
+    --cyan: #65CCE6;
+    --hover: #353A44;
+    --btn-idle: #30343E;
+    --btn-on: #344148;
+    --tab-on: #344B57;
+    --track: #363C48;
+    --tick: #E6EDF7;
+    --capsule: #465D7B;
+    --capsule-hover: #5B7595;
+    --red: #FF7C82;
+    --amber: #F2B866;
+    --green: #68DFA0;
+    --off: #ADB6C5;
+    --font: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    height: 100%;
+  }
+
+  body {
+    font-family: var(--font);
+    background:
+      radial-gradient(circle at 22% 18%, rgba(70, 93, 123, 0.16) 0%, transparent 44%),
+      radial-gradient(circle at 78% 32%, rgba(101, 204, 230, 0.08) 0%, transparent 46%),
+      var(--bg);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 14px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* 原生菜单栏 Popover 内嵌模式：无外边框、无假胶囊、无缝铺满 */
+  body.embedded {
+    background: var(--panel);
+    padding: 0;
+    display: block;
+    overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  body.embedded .stage {
+    gap: 0;
+    height: 100%;
+    align-items: stretch;
+  }
+  body.embedded .panel {
+    width: 100%;
+    max-width: none;
+    height: 100%;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  body.embedded .panel-body {
+    flex: 1;
+    height: auto;
+    min-height: 0;
+  }
+  body.embedded .capsule {
+    display: none;
+  }
+
+  .stage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+  }
+
+  .panel {
+    width: 436px;
+    max-width: calc(100vw - 24px);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 22px 54px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+  }
+
+  /* 顶栏：与 H-Cue 56px 规范一致 */
+  .panel-header {
+    height: 56px;
+    padding: 0 16px 0 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    position: relative;
+    flex-shrink: 0;
+  }
+  .panel-header::after {
+    content: "";
+    position: absolute;
+    left: 16px;
+    right: 16px;
+    bottom: 0;
+    height: 1px;
+    background: var(--line);
+  }
+  .header-left {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    min-width: 0;
+  }
+  .panel-title {
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--text);
+    letter-spacing: 0.1px;
+    white-space: nowrap;
+  }
+  .header-status {
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 225px;
+  }
+  .header-status.accent { color: var(--cyan); }
+  .header-status.err { color: var(--red); }
+
+  .header-btn {
+    min-width: 56px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 7px;
+    background: var(--btn-idle);
+    color: var(--text);
+    border: none;
+    font-size: 13px;
+    font-weight: 600;
+    font-family: var(--font);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+  .header-btn:hover:not(:disabled) { background: var(--hover); }
+  .header-btn:disabled {
+    color: var(--muted);
+    cursor: default;
+  }
+
+  /* 主体区域：双页等高，切换丝滑无跳动 */
+  .panel-body {
+    height: 334px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: #3F4550 transparent;
+  }
+  .panel-body::-webkit-scrollbar { width: 4px; }
+  .panel-body::-webkit-scrollbar-thumb { background: #3F4550; border-radius: 2px; }
+
+  .page {
+    display: none;
+    height: 100%;
+  }
+  .page.active {
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ===== 额度页 ===== */
+  .quota-page {
+    padding: 6px 14px 6px;
+  }
+
+  .provider-list {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    justify-content: space-between;
+  }
+
+  .provider-card {
+    padding: 11px 6px 11px;
+    position: relative;
+  }
+  .provider-card:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    bottom: 0;
+    height: 1px;
+    background: var(--line);
+  }
+  .provider-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+    gap: 8px;
+  }
+  .provider-title-wrap {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+  }
+  .provider-name {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .provider-tag {
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .provider-tag.refilled { color: var(--cyan); }
+  .provider-tag.ok { color: #8DD7B2; }
+  .provider-tag.err { color: var(--red); }
+
+  .warm-btn {
+    width: 76px;
+    height: 28px;
+    border-radius: 7px;
+    background: var(--btn-idle);
+    color: var(--muted);
+    border: none;
+    font-size: 12px;
+    font-family: var(--font);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    flex-shrink: 0;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+  .warm-btn:hover { background: var(--hover); }
+  .warm-btn.on {
+    background: var(--btn-on);
+    color: var(--text);
+  }
+  .warm-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--off);
+    flex-shrink: 0;
+  }
+
+  .quota-row {
+    display: flex;
+    align-items: center;
+    height: 21px;
+    margin-bottom: 4px;
+  }
+  .quota-row:last-child { margin-bottom: 0; }
+  .quota-label {
+    width: 46px;
+    font-size: 12px;
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+  .bar-track {
+    width: 168px;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--track);
+    position: relative;
+    flex-shrink: 0;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 3px;
+    background: var(--cyan);
+    transition: width 0.28s ease, background 0.2s ease;
+  }
+  .bar-fill.green { background: var(--green); }
+  .bar-fill.amber { background: var(--amber); }
+  .bar-fill.red { background: var(--red); }
+
+  .week-tick {
+    position: absolute;
+    top: -3px;
+    width: 2px;
+    height: 12px;
+    background: var(--tick);
+    border-radius: 1px;
+    transform: translateX(-1px);
+  }
+
+  .quota-meta {
+    flex: 1;
+    text-align: right;
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding-left: 8px;
+    font-variant-numeric: tabular-nums;
+  }
+  .quota-meta.bright { color: var(--text); }
+  .quota-meta.low { color: var(--amber); }
+  .pace-fast { color: var(--amber); }
+
+  .empty-hint {
+    font-size: 12px;
+    color: var(--muted);
+    padding: 10px 0 6px;
+  }
+
+  /* ===== 日志页 ===== */
+  .log-page {
+    padding: 10px 14px 10px;
+    gap: 10px;
+  }
+
+  .health-card {
+    background: var(--subcard);
+    border: 1px solid #353B47;
+    border-radius: 8px;
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+
+  .health-top {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+  }
+  .health-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-top: 5px;
+    flex-shrink: 0;
+    background: var(--green);
+  }
+  .health-dot.pulse {
+    animation: breathe 2s ease-in-out infinite;
+  }
+  .health-dot.warn { background: var(--amber); }
+  .health-dot.error { background: var(--red); }
+  .health-dot.idle { background: var(--off); }
+
+  @keyframes breathe {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.42; }
+  }
+
+  .health-copy {
+    min-width: 0;
+    flex: 1;
+  }
+  .health-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text);
+    line-height: 1.3;
+  }
+  .health-sub {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 3px;
+    line-height: 1.4;
+  }
+
+  .time-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .time-box {
+    background: #232730;
+    border-radius: 6px;
+    padding: 7px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .time-label {
+    font-size: 11px;
+    color: var(--dim);
+  }
+  .time-value {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .log-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+    padding: 0 2px;
+  }
+  .log-section-title {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .filter-group {
+    display: flex;
+    gap: 4px;
+  }
+  .filter-btn {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    font-family: var(--font);
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+  .filter-btn:hover { background: var(--hover); color: var(--text); }
+  .filter-btn.active {
+    background: var(--tab-on);
+    color: var(--cyan);
+  }
+
+  .log-list {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    padding-right: 2px;
+    scrollbar-width: thin;
+    scrollbar-color: #3F4550 transparent;
+  }
+  .log-list::-webkit-scrollbar { width: 4px; }
+  .log-list::-webkit-scrollbar-thumb { background: #3F4550; border-radius: 2px; }
+
+  .log-item {
+    padding: 9px 6px;
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    border-radius: 6px;
+  }
+  .log-item:hover { background: rgba(53, 58, 68, 0.55); }
+  .log-item:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    bottom: 0;
+    height: 1px;
+    background: var(--line);
+  }
+  .log-item:hover::after { opacity: 0; }
+
+  .log-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    margin-top: 6px;
+    flex-shrink: 0;
+    background: var(--green);
+  }
+  .log-dot.warm { background: var(--cyan); }
+  .log-dot.warn { background: var(--amber); }
+  .log-dot.error { background: var(--red); }
+  .log-dot.info { background: var(--off); }
+
+  .log-main {
+    min-width: 0;
+    flex: 1;
+  }
+  .log-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .log-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .log-time {
+    font-size: 11px;
+    color: var(--dim);
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  .log-detail {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 2px;
+    line-height: 1.4;
+    word-break: break-word;
+  }
+
+  .log-empty {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    color: var(--muted);
+    padding: 28px 10px;
+  }
+
+  /* 底部双页签：与 H-Cue 54px 规范一致 */
+  .panel-footer {
+    height: 54px;
+    padding: 9px 10px 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    position: relative;
+    flex-shrink: 0;
+  }
+  .panel-footer::before {
+    content: "";
+    position: absolute;
+    left: 16px;
+    right: 16px;
+    top: 0;
+    height: 1px;
+    background: var(--line);
+  }
+  .tab-btn {
+    flex: 1;
+    height: 35px;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    font-size: 13px;
+    font-weight: 500;
+    font-family: var(--font);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+  .tab-btn:hover { background: var(--hover); color: var(--text); }
+  .tab-btn.active {
+    background: var(--tab-on);
+    color: var(--cyan);
+    font-weight: 700;
+  }
+  .tab-badge {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--red);
+    display: none;
+  }
+  .tab-badge.show { display: inline-block; }
+
+  /* 底部 H-Cue 标志性胶囊 */
+  .capsule {
+    min-width: 118px;
+    height: 30px;
+    padding: 0 14px;
+    border-radius: 15px;
+    background: var(--capsule);
+    border: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    cursor: pointer;
+    transition: background 0.14s ease, transform 0.14s ease;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.34);
+  }
+  .capsule:hover { background: var(--capsule-hover); }
+  .capsule:active { transform: scale(0.98); }
+  .capsule-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--off);
+    flex-shrink: 0;
+  }
+  .capsule-label {
+    font-size: 13px;
+    color: var(--text);
+    font-family: var(--font);
+    letter-spacing: 0.2px;
+  }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="panel" role="application" aria-label="H-Cue 自动预热">
+      <header class="panel-header">
+        <div class="header-left">
+          <div class="panel-title">自动预热</div>
+          <div id="headerStatus" class="header-status">正在读取额度…</div>
+        </div>
+        <button id="refreshBtn" class="header-btn" type="button">刷新</button>
+      </header>
+
+      <main class="panel-body">
+        <!-- 页面 1：额度页 -->
+        <section id="pageQuota" class="page quota-page active" aria-label="额度">
+          <div id="providerList" class="provider-list"></div>
+        </section>
+
+        <!-- 页面 2：日志页 -->
+        <section id="pageLog" class="page log-page" aria-label="日志">
+          <div class="health-card">
+            <div class="health-top">
+              <span id="healthDot" class="health-dot pulse"></span>
+              <div class="health-copy">
+                <div id="healthTitle" class="health-title">正在连接本地巡检服务…</div>
+                <div id="healthSub" class="health-sub">仅查询额度，不会消耗 token</div>
+              </div>
+            </div>
+            <div class="time-grid">
+              <div class="time-box">
+                <span class="time-label">上次巡检</span>
+                <span id="lastCheckText" class="time-value">等待首次巡检</span>
+              </div>
+              <div class="time-box">
+                <span class="time-label">下次预计</span>
+                <span id="nextCheckText" class="time-value">计算中…</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="log-toolbar">
+            <span class="log-section-title">最近记录</span>
+            <div class="filter-group" role="tablist" aria-label="日志筛选">
+              <button class="filter-btn active" data-filter="all" type="button">全部</button>
+              <button class="filter-btn" data-filter="warm" type="button">预热</button>
+              <button class="filter-btn" data-filter="error" type="button">异常</button>
+            </div>
+          </div>
+
+          <div id="logList" class="log-list"></div>
+        </section>
+      </main>
+
+      <footer class="panel-footer" role="tablist" aria-label="页面切换">
+        <button id="tabQuota" class="tab-btn active" type="button" role="tab" aria-selected="true">额度</button>
+        <button id="tabLog" class="tab-btn" type="button" role="tab" aria-selected="false">
+          <span>日志</span>
+          <span id="logErrBadge" class="tab-badge" aria-hidden="true"></span>
+        </button>
+      </footer>
+    </div>
+
+    <button id="capsuleBtn" class="capsule" type="button" title="点击立即刷新三家额度">
+      <span id="capsuleDot" class="capsule-dot"></span>
+      <span id="capsuleLabel" class="capsule-label">AI工具箱</span>
+    </button>
+  </div>
+
+<script>
+(() => {
+  const params = new URLSearchParams(window.location.search);
+  const apiToken = params.get("token") || "";
+  const isEmbed = params.get("embed") === "1";
+  if (isEmbed) {
+    document.body.classList.add("embedded");
+  }
+
+  let currentTab = "quota";
+  let logFilter = "all";
+  let lastState = null;
+  let serverOffsetSec = 0;
+  let toastText = "";
+  let toastUntil = 0;
+  let ackInFlight = false;
+
+  function apiHeaders(extra = {}) {
+    return apiToken ? { ...extra, "X-HCue-Token": apiToken } : extra;
+  }
+
+  const $ = (id) => document.getElementById(id);
+
+  function nowSec() {
+    return Math.floor(Date.now() / 1000) + serverOffsetSec;
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function formatFiveCountdown(fivePct, resetTs, now) {
+    if (!resetTs) return fivePct >= 100 ? "已满血" : "待更新";
+    if (resetTs <= now) return fivePct >= 100 ? "已满血" : "即将重置";
+    const mins = Math.ceil((resetTs - now) / 60);
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    if (h === 0) return `${m}m 后回满`;
+    if (m === 0) return `${h}h 后回满`;
+    return `${h}h ${m}m 后回满`;
+  }
+
+  function formatRelativePast(ts, hm, now) {
+    if (!ts) return "尚未巡检";
+    const age = Math.max(0, now - ts);
+    let rel;
+    if (age < 45) rel = "刚刚";
+    else if (age < 3600) rel = `${Math.floor(age / 60)} 分钟前`;
+    else if (age < 86400) rel = `${Math.floor(age / 3600)} 小时前`;
+    else rel = "较早之前";
+    return hm ? `${rel} · ${hm}` : rel;
+  }
+
+  function formatRelativeFuture(ts, hm, now, refreshing) {
+    if (refreshing) return "正在巡检中…";
+    if (!ts) return "等待安排";
+    const diff = ts - now;
+    if (diff <= 5) return "即将开始";
+    let rel;
+    if (diff < 60) rel = `${diff} 秒后`;
+    else if (diff < 3600) rel = `${Math.ceil(diff / 60)} 分钟后`;
+    else {
+      const mins = Math.ceil(diff / 60);
+      const h = Math.floor(mins / 60);
+      const m = mins % 60;
+      rel = m === 0 ? `${h} 小时后` : `${h}小时${m}分后`;
+    }
+    return hm ? `${rel} · ${hm}` : rel;
+  }
+
+  function showToast(msg, ms = 2200) {
+    toastText = msg;
+    toastUntil = Date.now() + ms;
+    renderHeader();
+  }
+
+  function renderHeader() {
+    if (!lastState) return;
+    const statusEl = $("headerStatus");
+    const refreshBtn = $("refreshBtn");
+    const now = nowSec();
+
+    refreshBtn.disabled = !!lastState.refreshing;
+    refreshBtn.textContent = lastState.refreshing ? "刷新中" : "刷新";
+
+    statusEl.className = "header-status";
+    if (toastText && Date.now() < toastUntil) {
+      statusEl.textContent = toastText;
+      statusEl.classList.add("accent");
+      return;
+    }
+    if (lastState.refreshing) {
+      statusEl.textContent = "正在更新三家额度…";
+      return;
+    }
+    if (lastState.proxy_alert && lastState.proxy_alert.label) {
+      statusEl.textContent = lastState.proxy_alert.label;
+      statusEl.classList.add("err");
+      return;
+    }
+    const fresh = lastState.freshness || "待刷新";
+    const modeTag = lastState.mode === "readonly" ? " · 只读演示" : "";
+    statusEl.textContent = `${fresh}${modeTag}`;
+    if (lastState.status && lastState.status.level === "error") {
+      statusEl.classList.add("err");
+    }
+  }
+
+  function renderQuotaPage() {
+    if (!lastState) return;
+    const now = nowSec();
+
+    const listEl = $("providerList");
+    listEl.innerHTML = (lastState.providers || []).map((p) => {
+      const tagClass = p.error
+        ? "provider-tag err"
+        : p.refilled
+          ? "provider-tag refilled"
+          : (p.warm_enabled && p.quota ? "provider-tag ok" : "provider-tag");
+      const tagHtml = p.warm_hint ? `<span class="${tagClass}">${escapeHtml(p.warm_hint)}</span>` : "";
+
+      let bodyHtml = "";
+      if (p.error) {
+        bodyHtml = `<div class="empty-hint">暂未获取到额度，恢复连接后自动更新</div>`;
+      } else if (!p.quota) {
+        bodyHtml = `<div class="empty-hint">正在读取额度…</div>`;
+      } else {
+        const q = p.quota;
+        const fiveText = formatFiveCountdown(q.five_pct, q.five_reset, now);
+        const fiveColor = q.low ? "amber" : (p.refilled ? "green" : "");
+        const fiveWidth = q.five_pct > 0 ? Math.max(4, q.five_pct) : 0;
+        const weekColor = (q.pace_fast || q.low) ? "amber" : "";
+        const weekWidth = q.week_pct > 0 ? Math.max(4, q.week_pct) : 0;
+        const tickHtml = typeof q.week_time_left_pct === "number"
+          ? `<span class="week-tick" style="left:${Math.max(1, Math.min(99, q.week_time_left_pct)).toFixed(1)}%"></span>`
+          : "";
+        const fastHtml = q.pace_fast ? ` · <span class="pace-fast">偏快</span>` : "";
+
+        bodyHtml = `
+          <div class="quota-row">
+            <span class="quota-label">5小时</span>
+            <div class="bar-track">
+              <div class="bar-fill ${fiveColor}" style="width:${fiveWidth}%"></div>
+            </div>
+            <span class="quota-meta ${q.low ? "low" : "bright"}">剩 ${q.five_pct}% · ${escapeHtml(fiveText)}</span>
+          </div>
+          <div class="quota-row">
+            <span class="quota-label">本周</span>
+            <div class="bar-track">
+              <div class="bar-fill ${weekColor}" style="width:${weekWidth}%"></div>
+              ${tickHtml}
+            </div>
+            <span class="quota-meta">剩 ${q.week_pct}% · ${escapeHtml(q.week_day)}${fastHtml}</span>
+          </div>
+        `;
+      }
+
+      return `
+        <article class="provider-card">
+          <div class="provider-head">
+            <div class="provider-title-wrap">
+              <span class="provider-name">${escapeHtml(p.name)}</span>
+              ${tagHtml}
+            </div>
+            <button class="warm-btn ${p.warm_enabled ? "on" : ""}" data-pool="${escapeHtml(p.key)}" type="button">
+              <span class="warm-dot" style="background:${escapeHtml(p.dot_color)}"></span>
+              <span>${p.warm_enabled ? "预热开" : "预热关"}</span>
+            </button>
+          </div>
+          ${bodyHtml}
+        </article>
+      `;
+    }).join("");
+  }
+
+  function renderLogPage() {
+    if (!lastState) return;
+    const now = nowSec();
+    const st = lastState.status || { level: "ok", headline: "巡检正常", subtext: "" };
+
+    const dot = $("healthDot");
+    dot.className = "health-dot";
+    if (st.level === "ok") dot.classList.add("pulse");
+    else if (st.level === "warn") dot.classList.add("warn");
+    else if (st.level === "error") dot.classList.add("error");
+    else dot.classList.add("idle");
+
+    $("healthTitle").textContent = st.headline;
+    $("healthSub").textContent = st.subtext;
+    $("lastCheckText").textContent = formatRelativePast(lastState.last_check_at, lastState.last_check_hm, now);
+    $("nextCheckText").textContent = formatRelativeFuture(lastState.next_check_at, lastState.next_check_hm, now, lastState.refreshing);
+
+    const allLogs = lastState.logs || [];
+    const filtered = allLogs.filter((item) => {
+      if (logFilter === "all") return true;
+      if (logFilter === "warm") return item.kind === "warm";
+      if (logFilter === "error") return item.kind === "error" || item.kind === "warn";
+      return true;
+    });
+
+    const listEl = $("logList");
+    if (!filtered.length) {
+      const emptyCopy = logFilter === "warm"
+        ? "目前还没有发送过预热请求"
+        : logFilter === "error"
+          ? "目前一切正常，没有报错记录"
+          : "还没有巡检记录，点右上角「刷新」试试";
+      listEl.innerHTML = `<div class="log-empty">${emptyCopy}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = filtered.map((ev) => {
+      const dotClass = ev.kind === "warm"
+        ? "log-dot warm"
+        : ev.kind === "error"
+          ? "log-dot error"
+          : ev.kind === "warn"
+            ? "log-dot warn"
+            : ev.kind === "info"
+              ? "log-dot info"
+              : "log-dot";
+      return `
+        <div class="log-item">
+          <span class="${dotClass}"></span>
+          <div class="log-main">
+            <div class="log-head">
+              <span class="log-title">${escapeHtml(ev.title)}</span>
+              <span class="log-time">${escapeHtml(ev.time)}</span>
+            </div>
+            ${ev.detail ? `<div class="log-detail">${escapeHtml(ev.detail)}</div>` : ""}
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function renderCapsuleAndBadges() {
+    if (!lastState) return;
+    $("capsuleDot").style.background = lastState.capsule_color || "#ADB6C5";
+    $("capsuleLabel").textContent = lastState.mode === "readonly" ? "自动预热" : "AI工具箱";
+    const hasErr = (lastState.providers || []).some((p) => !!p.error);
+    $("logErrBadge").classList.toggle("show", hasErr && currentTab !== "log");
+  }
+
+  function renderAll() {
+    renderHeader();
+    renderQuotaPage();
+    renderLogPage();
+    renderCapsuleAndBadges();
+  }
+
+  async function ackRefillIfNeeded() {
+    if (ackInFlight || currentTab !== "quota" || !lastState) return;
+    if (document.visibilityState === "hidden") return;
+    const hasRefilled = (lastState.providers || []).some((p) => !!p.refilled);
+    if (!hasRefilled) return;
+    ackInFlight = true;
+    try {
+      const res = await fetch("/api/ack-refill", {
+        method: "POST",
+        headers: apiHeaders(),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        lastState = data;
+        renderCapsuleAndBadges();
+      }
+    } catch (_) {
+    } finally {
+      ackInFlight = false;
+    }
+  }
+
+  function applyState(data) {
+    lastState = data;
+    if (typeof data.now === "number") {
+      serverOffsetSec = data.now - Math.floor(Date.now() / 1000);
+    }
+    renderAll();
+    ackRefillIfNeeded();
+  }
+
+  async function fetchState() {
+    try {
+      const res = await fetch("/api/state", {
+        cache: "no-store",
+        headers: apiHeaders(),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      applyState(data);
+    } catch (_) {
+      $("headerStatus").textContent = "本地服务未连接";
+      $("headerStatus").className = "header-status err";
+    }
+  }
+
+  async function triggerRefresh() {
+    if (lastState && lastState.refreshing) return;
+    try {
+      const res = await fetch("/api/refresh", {
+        method: "POST",
+        headers: apiHeaders(),
+      });
+      if (res.ok) {
+        applyState(await res.json());
+        showToast("正在只读刷新三家额度…", 1800);
+      }
+    } catch (_) {
+      showToast("刷新失败，请检查本地服务", 2400);
+    }
+  }
+
+  async function togglePool(pool) {
+    try {
+      const res = await fetch("/api/toggle", {
+        method: "POST",
+        headers: apiHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ pool }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        applyState(data);
+        const target = (data.providers || []).find((p) => p.key === pool);
+        if (target) {
+          showToast(
+            target.warm_enabled
+              ? `已开启 ${target.name} 预热开关`
+              : `已关闭 ${target.name} 预热开关`
+          );
+        }
+      }
+    } catch (_) {
+      showToast("切换失败，请重试", 2200);
+    }
+  }
+
+  window.hcueRefreshView = () => {
+    fetchState().then(() => ackRefillIfNeeded());
+  };
+
+  function switchTab(tab) {
+    currentTab = tab;
+    $("tabQuota").classList.toggle("active", tab === "quota");
+    $("tabQuota").setAttribute("aria-selected", String(tab === "quota"));
+    $("tabLog").classList.toggle("active", tab === "log");
+    $("tabLog").setAttribute("aria-selected", String(tab === "log"));
+    $("pageQuota").classList.toggle("active", tab === "quota");
+    $("pageLog").classList.toggle("active", tab === "log");
+    renderCapsuleAndBadges();
+    if (tab === "quota") ackRefillIfNeeded();
+  }
+
+  $("tabQuota").addEventListener("click", () => switchTab("quota"));
+  $("tabLog").addEventListener("click", () => switchTab("log"));
+  $("refreshBtn").addEventListener("click", triggerRefresh);
+  $("capsuleBtn").addEventListener("click", triggerRefresh);
+
+  $("providerList").addEventListener("click", (e) => {
+    const btn = e.target.closest(".warm-btn");
+    if (!btn) return;
+    const pool = btn.getAttribute("data-pool");
+    if (pool) togglePool(pool);
+  });
+
+  document.querySelectorAll(".filter-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      logFilter = btn.getAttribute("data-filter") || "all";
+      document.querySelectorAll(".filter-btn").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+      renderLogPage();
+    });
+  });
+
+  fetchState();
+  setInterval(fetchState, 3000);
+  setInterval(() => {
+    if (lastState) {
+      renderHeader();
+      if (currentTab === "quota") renderQuotaPage();
+      else renderLogPage();
+    }
+  }, 1000);
+})();
+</script>
+</body>
+</html>

@@ -2,7 +2,6 @@
 use crate::{atomic, quota::{self, ProviderQuota}, R};
 use serde_json::Value;
 use std::{fs,io::{BufRead,BufReader,Write},path::{Path,PathBuf},process::{Child,Command,Stdio},sync::{mpsc,atomic::{AtomicBool,Ordering}},thread,time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
-use std::os::windows::process::CommandExt;
 
 const WINDOW:u64=5*3600;
 const NO_WINDOW:u64=5;
@@ -75,6 +74,7 @@ fn last_attempt(root:&Path)->R<u64>{
         Err(_)=>Err("无法读取预热记录".into())
     }
 }
+#[cfg(windows)]
 pub(crate) fn executable()->R<PathBuf>{
     // npm official Windows distribution and standalone CLI. Never run a shell shim.
     for base in std::env::var_os("APPDATA").into_iter().map(PathBuf::from){
@@ -86,11 +86,46 @@ pub(crate) fn executable()->R<PathBuf>{
     if let Some(paths)=std::env::var_os("PATH"){for p in std::env::split_paths(&paths){let exe=p.join("codex.exe");if exe.is_file(){return Ok(exe)}}}
     Err("未找到官方 Codex CLI".into())
 }
+#[cfg(not(windows))]
+pub(crate) fn executable()->R<PathBuf>{
+    if let Some(custom)=std::env::var_os("HCUE_CODEX_BIN"){
+        let p=PathBuf::from(custom);
+        if crate::is_executable_file(&p){return Ok(p)}
+    }
+    if let Some(paths)=std::env::var_os("PATH"){
+        for p in std::env::split_paths(&paths){
+            let exe=p.join("codex");
+            if crate::is_executable_file(&exe){return Ok(exe)}
+        }
+    }
+    let mut fallbacks=vec![
+        PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+        PathBuf::from("/usr/local/bin/codex"),
+        PathBuf::from("/opt/homebrew/bin/codex"),
+    ];
+    if let Some(home)=std::env::var_os("HOME"){
+        let h=PathBuf::from(home);
+        fallbacks.push(h.join(".local/bin/codex"));
+        fallbacks.push(h.join(".npm-global/bin/codex"));
+        fallbacks.push(h.join(".volta/bin/codex"));
+    }
+    for p in fallbacks{if crate::is_executable_file(&p){return Ok(p)}}
+    Err("未找到官方 Codex CLI".into())
+}
+pub fn executable_path()->R<PathBuf>{executable()}
+#[cfg(windows)]
+fn is_reserved()->bool{crate::task::reserved(0)}
+#[cfg(not(windows))]
+fn is_reserved()->bool{false}
 pub(crate) struct OwnedChild(pub(crate) Child);
 impl Drop for OwnedChild{fn drop(&mut self){if self.0.try_wait().ok().flatten().is_none(){let _=self.0.kill();let _=self.0.wait();}}}
 pub(crate) fn spawn(exe:&Path,root:&Path,args:&[&str])->R<OwnedChild>{
-    let child=Command::new(exe).args(args).current_dir(root).creation_flags(0x08000000)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"官方 Codex 进程无法启动")?;
+    let mut cmd=Command::new(exe);
+    cmd.args(args).current_dir(root)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    crate::hide_console(&mut cmd);
+    crate::proxy::apply_child_env(&mut cmd);
+    let child=cmd.spawn().map_err(|_|"官方 Codex 进程无法启动")?;
     Ok(OwnedChild(child))
 }
 pub(crate) fn lines(child:&mut OwnedChild)->R<mpsc::Receiver<String>>{
@@ -210,6 +245,11 @@ pub fn probe(root:&Path)->R<Outcome>{
     let exe=executable()?;let stop=AtomicBool::new(false);let q=query(&exe,root,&stop)?;
     Ok(Outcome{due:0,sent:false,used:q.five.used,week:q.week.used,reset:q.five.reset,week_reset:q.week.reset,receipt:None,early_reset:false})
 }
+pub fn ping_once(work:&Path,stop:&AtomicBool)->R<Completion>{
+    let exe=executable()?;
+    fs::create_dir_all(work).map_err(|_|"无法建立预热测试目录")?;
+    ping(&exe,work,stop)
+}
 pub fn run(root:&Path,stop:&AtomicBool)->R<Outcome>{
     let exe=executable()?;
     let work=root.join("prewarm-work");fs::create_dir_all(&work).map_err(|_|"无法建立独立预热目录")?;
@@ -225,7 +265,7 @@ pub fn run(root:&Path,stop:&AtomicBool)->R<Outcome>{
     if old.as_deref()!=Some(snapshot.as_str()){atomic(&observation,&snapshot)?;}
     let (due,receipt)=match action{
         Action::Wait(t)=>(t,None),
-        Action::Ping if crate::task::reserved(0)=>(at+60,None),
+        Action::Ping if is_reserved()=>(at+60,None),
         Action::Ping=>{
             // Persist the attempt before sending. An ambiguous completion never causes a duplicate.
             atomic(&root.join("prewarm-last.txt"),&at.to_string())?;

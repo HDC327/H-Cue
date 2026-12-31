@@ -5,6 +5,7 @@ use super::*;
  assert_eq!(q.five.reset,0);
  let view=Outcome{due:0,sent:false,used:0.,week:q.week.used,reset:q.five.reset,week_reset:q.week.reset,receipt:None,early_reset:false}.to_provider_quota();
  assert_eq!(view.five_reset,None);
+ #[cfg(windows)]
  assert!(crate::task::trigger(Some(view),1000).unwrap_err().contains("已满"));
  assert!(parse_quota(&sample.replace("Percent\":0","Percent\":1")).is_err());
 }
