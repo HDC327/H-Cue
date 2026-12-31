@@ -4,7 +4,7 @@ mod render;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
-mod sheet;
+use win_app::sheet;
 
 #[cfg(not(windows))]
 fn main() {
@@ -19,7 +19,9 @@ fn main() {
 
 #[cfg(windows)]
 mod win_app {
-use super::{native, render, sheet};
+use super::{native, render};
+#[path = "../sheet.rs"]
+pub(super) mod sheet;
 
 use std::{
     cell::RefCell,
