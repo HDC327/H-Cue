@@ -128,26 +128,43 @@ fn query(exe:&Path,root:&Path,stop:&AtomicBool)->R<Quota>{
 }
 #[derive(Debug)]pub struct Completion{pub id:String,pub input_tokens:u64,pub cached_input_tokens:u64,pub output_tokens:u64}
 fn completion(bytes:&[u8])->Option<Completion>{
-    let mut id=None;let mut input=0u64;let mut cached=0u64;let mut output=None;
-    for l in String::from_utf8_lossy(bytes).lines(){if let Ok(v)=serde_json::from_str::<Value>(l){
-        match v["type"].as_str(){
-            Some("thread.started")=>id=v["thread_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=128&&s.chars().all(|c|c.is_ascii_alphanumeric()||c=='-')).map(str::to_owned),
-            Some("turn.completed")=>{
-                let u=&v["usage"];
-                input=u["input_tokens"].as_u64().unwrap_or(0);
-                cached=u["cached_input_tokens"].as_u64().unwrap_or(0);
-                output=u["output_tokens"].as_u64().filter(|n|*n>0);
+    let mut id=None;
+    let mut ok=false;
+    let mut receipt=None;
+    for line in bytes.split(|c|*c==b'\n').filter(|l|!l.is_empty()){
+        let v:Value=serde_json::from_slice(line).ok()?;
+        if receipt.is_some(){return None}
+        match v["type"].as_str()?{
+            "thread.started" if id.is_none()=>{
+                id=Some(v["thread_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=128&&s.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'))?.to_owned());
             }
-            Some("turn.failed")|Some("error")=>return None,
-            Some("item.started")|Some("item.completed") if matches!(v["item"]["type"].as_str(),Some("command_execution"|"mcp_tool_call"|"web_search"|"file_change"))=>return None,
-            _=>{}
+            "turn.started" if id.is_some()=>{}
+            "item.completed" if v["item"]["type"]=="agent_message" && !ok && id.is_some()=>{
+                if v["item"]["text"].as_str()?.trim()!="OK"{return None}
+                ok=true;
+            }
+            "item.completed" if v["item"]["type"]=="error" && v["item"]["severity"]=="warning"=>{}
+            "turn.completed" if ok=>{
+                let u=&v["usage"];
+                receipt=Some(Completion{id:id.take()?,input_tokens:u["input_tokens"].as_u64()?,
+                    cached_input_tokens:u["cached_input_tokens"].as_u64().unwrap_or(0),
+                    output_tokens:u["output_tokens"].as_u64().filter(|v|*v>0)?});
+            }
+            _=>return None,
         }
-    }}
-    Some(Completion{id:id?,input_tokens:input,cached_input_tokens:cached,output_tokens:output?})
+    }
+    receipt
 }
 #[cfg(test)]fn turn_completed(bytes:&[u8])->bool{completion(bytes).is_some()}
 fn ping(exe:&Path,root:&Path,stop:&AtomicBool)->R<Completion>{
-    let mut child=spawn(exe,root,&["exec","--ephemeral","--json","--skip-git-repo-check","--ignore-user-config","--ignore-rules","--sandbox","read-only","-m",PING_MODEL,"-c","model_reasoning_effort=\"low\"","Reply OK only. Do not use tools, read files, access network tools, or take any actions."])?;
+    let instructions=root.join("ping.md");
+    atomic(&instructions,"Reply OK only. No tools. No actions.")?;
+    let file=format!("model_instructions_file={}",serde_json::to_string(&instructions).map_err(|_|"预热路径无效")?);
+    let mut child=spawn(exe,root,&["exec","--ephemeral","--json","--skip-git-repo-check","--ignore-user-config","--ignore-rules",
+        "--sandbox","read-only","-m",PING_MODEL,"-c","model_reasoning_effort=\"low\"","-c",&file,
+        "-c","project_doc_max_bytes=0","-c","web_search=\"disabled\"",
+        "--disable","plugins","--disable","apps","--disable","shell_tool","--disable","multi_agent",
+        "--disable","computer_use","--disable","unified_exec","--disable","code_mode","--disable","sleep_tool","Reply OK only."])?;
     drop(child.0.stdin.take());
     let rx=lines(&mut child)?;let start=Instant::now();let mut bytes=Vec::new();
     while start.elapsed()<Duration::from_secs(120)&&!stop.load(Ordering::Acquire){

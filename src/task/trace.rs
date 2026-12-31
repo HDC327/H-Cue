@@ -1,5 +1,6 @@
 //! One file per task. Only the current owner of the attempt writes it.
 use super::*;
+pub const REPLIED:&str="回复已核对";
 pub const BUSY:&str="对话占用，未接上";
 pub const UNCERTAIN:&str="结果待确认";
 pub const STARTED:&str="已接上，执行中";
@@ -7,6 +8,11 @@ pub const NEW_STARTED:&str="副桌执行中";
 pub const NEED_BIND:&str="请重新绑定对话";
 pub fn advice(reason:&str)->&'static str {
  match reason {
+ REPLIED=>"已核对指定回复，副桌已清理，无需提交。",
+ owner::MODEL_CONFLICT=>"原客户端只能沿用原模型与强度。请释放占用再重试，或选择原设置重新预约。",
+ owner::QUEUED=>"已向原客户端排队，等待此消息的独立回执。",
+ owner::OBSERVING|owner::DETACHED=>"由原客户端执行。在此停止跟踪不会中断原客户端，请在原对话查看或停止。",
+
  BUSY|"占用，稍后复核"=>"原客户端持有写入权。先确认它是否还在工作，释放后再检查。占用不代表正在执行。",
  "运行服务不可用，未提交"|"运行服务异常，请核实"=>"Codex 运行服务报错，请核实工作目录，保留现场后从独立窗口启动工具箱。",
  "已接上，执行中"|"副桌执行中"=>"已收到目标会话的新一轮工作事件，尚未完成。",
@@ -51,7 +57,7 @@ pub(super) fn prune(root:&Path,protected:&[&str]){
  }
  }
 }
-pub struct Trace { root:PathBuf, data:Value, pub session:String, pub started:bool,pub provisioning:bool }
+pub struct Trace { root:PathBuf, data:Value, pub session:String, pub started:bool,pub provisioning:bool, pub answer:String, pub used_tool:bool }
 impl Trace {
  pub fn begin(root:&Path,pool:usize,t:&Task)->R<Self>{
  fs::create_dir_all(dir(root)).map_err(|_|"无法保存诊断")?;
@@ -59,7 +65,7 @@ impl Trace {
  let a=data["attempts"].as_array_mut().ok_or("诊断记录损坏")?;
  if a.len()>=32 {a.remove(0);}
  a.push(json!({"id":unique_id(),"scheduled":t.fire_at,"session":t.session,"turn":t.turn,"auto":t.automatic,"events":[]}));
- let mut tr=Self{root:root.into(),data,session:t.session.clone(),started:false,provisioning:false};
+ let mut tr=Self{root:root.into(),data,session:t.session.clone(),started:false,provisioning:false,answer:String::new(),used_tool:false};
  tr.event("已触发")?;
  Ok(tr)
  }
@@ -71,6 +77,13 @@ impl Trace {
  a["session"]=json!(self.session);
  a["events"].as_array_mut().unwrap().push(json!([now,label]));
  atomic(&path(&self.root,self.data["task"].as_str().unwrap()),&self.data.to_string()).map_err(|_|"无法保存诊断".into())
+ }
+ pub fn queued(&mut self,client_id:&str,submission_id:&str)->R<()>{
+    let a=self.data["attempts"].as_array_mut().unwrap().last_mut().unwrap();
+    a["cli_exit"]=a["exit"].take();
+    a["client_message"]=json!(client_id);
+    a["submission"]=json!(submission_id);
+    self.event(owner::QUEUED)
  }
  pub fn code(&mut self,c:i32){
  self.data["attempts"].as_array_mut().unwrap().last_mut().unwrap()["exit"]=json!(c);

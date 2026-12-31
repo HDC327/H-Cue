@@ -282,3 +282,4 @@ pub mod quota;
 pub mod prewarm;
 pub mod agy;
 pub mod task;
+pub mod usage;

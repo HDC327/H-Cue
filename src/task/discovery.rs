@@ -55,16 +55,20 @@ impl Scheduler {
  for s in items.into_iter().filter(|s|s.state==sessions::LIMITED){
  let key=format!("{}:{}",s.id,s.turn);
  if s.at<=self.since||s.at>now||self.consumed.contains(&key)||!sessions::valid(&s.id)||!sessions::valid(&s.turn){continue}
- let skip=self.pools.iter().flatten().any(|t|t.session==s.id&&(t.pending()||t.turn==s.turn))
- || s.cwd.starts_with(std::env::temp_dir().join("hcue-wt"))||s.cwd.starts_with(self.root.join("prewarm-work"))
- ||s.cwd.components().any(|x|x.as_os_str().to_string_lossy().starts_with("hcue-check-"));
+ if sessions::is_internal_dir(&s.cwd,&self.root) {continue}
  self.consumed.push(key);
- if self.consumed.len()>2048{self.consumed.remove(0);}
- if skip {let _=self.save();continue}
+ // A user-managed session already in the queue must not come back after cancellation.
+ if self.pools.iter().flatten().any(|t|t.session==s.id&&(t.pending()||t.turn==s.turn)){
+     let _=self.save();
+     continue
+ }
  // Store the decision in the same atomic write as the new queue entry.
  let pref_model = self.prefs[0].model.clone();
  let pref_effort = self.prefs[0].effort.clone();
- if self.enqueue(0,&s.cwd,Some(&s),0,true,&pref_model,&pref_effort).is_err(){self.discovery_error=Some("中断项目无法预约".into());let _=self.save();}
+ if self.enqueue(0,&s.cwd,Some(&s),0,true,&pref_model,&pref_effort).is_err(){
+ self.consumed.pop();
+ self.discovery_error=Some("中断项目暂不可用，稍后重试".into());
+ }
  changed=true;
  }
  changed
@@ -88,11 +92,12 @@ impl Scheduler {
 }
 impl Task{
  pub fn can_retry(&self)->bool{
- self.status==Failed&&matches!(self.summary.as_str(),trace::BUSY|"额度未回满"|"额度查询失败"|"原对话未找到"|"无法启动 CLI"|"对话状态待确认") &&
+ self.status==Failed&&matches!(self.summary.as_str(),trace::BUSY|owner::MODEL_CONFLICT|"额度未回满"|"额度查询失败"|"原对话未找到"|"无法启动 CLI"|"对话状态待确认") &&
  (!self.session.is_empty()||self.spec_path.is_some()&&self.worktree_path.is_none())
  }
  pub fn label(&self)->&str{
  match self.status{
+ Done if self.spec_path.is_some()&&self.branch.is_empty()=>trace::REPLIED,
  Done if self.spec_path.is_some()=>"已完成",
  Done=>"本轮完成",
  Armed if self.summary.is_empty()=>if self.automatic{"等额度恢复"}else{"回满+2m"},

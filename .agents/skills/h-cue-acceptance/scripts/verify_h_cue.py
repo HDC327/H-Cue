@@ -100,6 +100,7 @@ GMEM_MOVEABLE = 0x0002
 WM_CLOSE = 0x0010
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONUP = 0x0202
+WM_MOUSEWHEEL = 0x020A
 WM_APP_SHOW = 0x8004  # WM_APP (0x8000) + 4
 
 kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
@@ -224,12 +225,28 @@ def capture_window_png(panel_hwnd: int, dest: pathlib.Path, settle: float = 0.08
     return img.size
 
 
-def parse_first_prompt_body() -> str:
+def expected_prompt_tabs() -> list[list[tuple[str, str]]]:
+    """按词库分组提供独立于窗口渲染的预期正文，正文中的 Markdown 标题不分组。"""
     text = PROMPTS_PATH.read_text(encoding="utf-8").replace("\r\n", "\n")
-    m = re.search(r"### \[p01\][^\n]*\n<!-- prompt -->\n(.*?)\n<!-- /prompt -->", text, re.S)
-    if not m:
-        raise RuntimeError("未能从 PROMPTS.md 解析出 [p01] 正文")
-    return m.group(1).strip()
+    tabs: list[list[tuple[str, str]]] = [[], [], []]
+    stages = {"开始前": 0, "需求": 0, "进行时": 1, "优化": 1, "完成后": 2, "验收": 2}
+    tab = None
+    for section, key, body in re.findall(
+        r"^## ([^\n]+)$|^### \[([^\]]+)\] [^\n]+\n<!-- prompt -->\n(.*?)\n<!-- /prompt -->$",
+        text, re.M | re.S,
+    ):
+        if section:
+            tab = stages.get(section)
+        elif tab is not None:
+            tabs[tab].append((key, body.strip()))
+    if not all(tabs) or tabs[0][0][0] != "p01":
+        raise RuntimeError("词库缺少分组或首条提示词不是 [p01]")
+    return tabs
+
+
+def prompt_height(cards: list[tuple[str, str]]) -> int:
+    # 设计尺寸：页眉 56、页脚 54、卡片 88，最多同时可见 6 条。
+    return 56 + 88 * min(6, len(cards)) + 54
 
 
 def file_sha256(path: pathlib.Path) -> str:
@@ -338,13 +355,15 @@ def run_layer_diag(exe: pathlib.Path, results: list[CheckResult], out_dir: pathl
         code, out, err, ms = run_cmd([str(run_exe), "--render-diagnostics", str(diag_dir)], cwd=work, timeout=60)
         try:
             assert code == 0 and "PASS diagnostics exported" in out, f"exit={code} out={out} err={err}"
+            heights = [prompt_height(cards) for cards in expected_prompt_tabs()]
             expected_panels = {
-                "diagnostic-tab-0.png": (436, 550),
-                "diagnostic-tab-1.png": (436, 462),
-                "diagnostic-tab-2.png": (436, 374),
+                "diagnostic-tab-0.png": (436, heights[0]),
+                "diagnostic-tab-1.png": (436, heights[1]),
+                "diagnostic-tab-2.png": (436, heights[2]),
                 "diagnostic-tab-3.png": (436, 436),
                 "diagnostic-tab-4.png": (436, 506),
                 "diagnostic-quota-error-refill.png": (436, 436),
+                "diagnostic-quota-surplus.png": (436, 436),
             }
             panel_artifacts: list[str] = []
             for fname, exp_size in expected_panels.items():
@@ -352,15 +371,19 @@ def run_layer_diag(exe: pathlib.Path, results: list[CheckResult], out_dir: pathl
                 assert p.is_file(), f"缺少渲染文件: {fname}"
                 with Image.open(p) as im:
                     assert im.size == exp_size, f"{fname} 尺寸错误: 实际 {im.size} != 预期 {exp_size}"
+                    if fname == "diagnostic-quota-surplus.png":
+                        rgb_im = im.convert("RGB")
+                        pixels = list(rgb_im.get_flattened_data() if hasattr(rgb_im, "get_flattened_data") else rgb_im.getdata())
+                        assert (0x68, 0xDF, 0xA0) in pixels, "diagnostic-quota-surplus.png 未检测到抓紧用翠绿像素 #68dfa0"
                 panel_artifacts.append(str(p))
             results.append(CheckResult(
                 case_id="DIAG-01",
                 layer="diag",
                 category="unit_or_sim",
-                title="五页签与异常/回血渲染尺寸基线检查",
+                title="五页签与异常/回血/抓紧用渲染尺寸基线检查",
                 passed=True,
                 duration_ms=ms,
-                evidence="6 张诊断面板 PNG 尺寸精确合规（需求 436×550、优化 436×462、验收 436×374、额度 436×436、权益 436×506）",
+                evidence=f"7 张诊断面板 PNG 尺寸精确合规（需求 436×{heights[0]}、优化 436×{heights[1]}、验收 436×{heights[2]}、额度 436×436、权益 436×506，含抓紧用翠绿高亮校验）",
                 artifacts=panel_artifacts,
             ))
 
@@ -678,6 +701,15 @@ def run_layer_cli_mcp(exe: pathlib.Path, results: list[CheckResult], out_dir: pa
                 c5, o5, _, _ = run_cmd([str(run_exe), "--diagnose", "diagnose_failure", "../escape"], cwd=work)
                 assert c5 != 0 and "error" in json.loads(o5), f"非法 ID 未被拦截: exit={c5} out={o5}"
 
+                c6, o6, _, _ = run_cmd([str(run_exe), "--diagnose", "list_prompts"], cwd=work)
+                assert c6 == 0, f"list_prompts 失败: {o6}"
+                d_prompts = json.loads(o6)
+                assert d_prompts["result"]["usage_available"] is True
+                assert len(d_prompts["result"]["prompts"]) >= 1
+
+                c7, o7, _, _ = run_cmd([str(run_exe), "--diagnose", "list_prompts", "9"], cwd=work)
+                assert c7 != 0 and "error" in json.loads(o7), f"非法 stage 未被拦截: exit={c7} out={o7}"
+
                 assert file_sha256(state_file) == hash_before, "CLI 只读查询修改了 tasks-state.json"
 
                 # 损坏队列离线只读测试（不修改坏文件）
@@ -723,12 +755,14 @@ def run_layer_cli_mcp(exe: pathlib.Path, results: list[CheckResult], out_dir: pa
                         {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "diagnose_failure", "arguments": {"id": meta["conflict_id"]}}},
                         {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "diagnose_failure", "arguments": {"id": "../bad"}}},
                         {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "list_tasks", "arguments": {"pool": 9}}},
+                        {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "list_prompts", "arguments": {"stage": 0, "include_body": False}}},
+                        {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "list_prompts", "arguments": {"stage": 9}}},
                     ]
                 ) + "\n"
                 mc, mo, me, _ = run_cmd([str(run_exe), "--mcp"], cwd=work, input_text=requests_payload, timeout=30)
                 assert mc == 0, f"MCP 退出非 0: {mc} err={me}"
                 responses = [json.loads(line) for line in mo.splitlines() if line.strip()]
-                assert len(responses) == 9, f"预期 9 条 JSON-RPC 响应，实际 {len(responses)}"
+                assert len(responses) == 11, f"预期 11 条 JSON-RPC 响应，实际 {len(responses)}"
 
                 by_id = {r["id"]: r for r in responses}
                 assert by_id[1]["result"]["serverInfo"]["name"] == "h-cue"
@@ -736,26 +770,33 @@ def run_layer_cli_mcp(exe: pathlib.Path, results: list[CheckResult], out_dir: pa
 
                 tools = by_id[3]["result"]["tools"]
                 tool_names = [t["name"] for t in tools]
-                assert tool_names == ["health_check", "list_sessions", "list_tasks", "get_attempt", "diagnose_failure"]
+                assert tool_names == ["health_check", "list_sessions", "list_tasks", "get_attempt", "diagnose_failure", "list_prompts"]
                 assert all(t["annotations"]["readOnlyHint"] is True and t["annotations"]["destructiveHint"] is False for t in tools)
 
                 att_payload = json.loads(by_id[6]["result"]["content"][0]["text"])
                 diag_payload = json.loads(by_id[7]["result"]["content"][0]["text"])
+                prompts_payload = json.loads(by_id[10]["result"]["content"][0]["text"])
                 assert by_id[6]["result"]["isError"] is False
                 assert by_id[7]["result"]["isError"] is False
+                assert by_id[10]["result"]["isError"] is False
+                assert len(prompts_payload["result"]["prompts"]) >= 1
+                assert "body" not in prompts_payload["result"]["prompts"][0]
                 assert att_payload["result"]["summary"] == "对话占用，未接上"
                 assert diag_payload["result"]["summary"] == "对话占用，未接上"
                 assert "占用不代表正在执行" in diag_payload["result"]["advice"]
                 assert by_id[8]["result"]["isError"] is True
                 assert by_id[9]["result"]["isError"] is True
+                assert by_id[11]["result"]["isError"] is True
                 assert file_sha256(state_file) == hash_before, "MCP 只读调用修改了 tasks-state.json"
 
                 evidence_dump["mcp"] = {
                     "tools": tool_names,
                     "get_attempt": att_payload,
                     "diagnose_failure": diag_payload,
+                    "list_prompts_count": len(prompts_payload["result"]["prompts"]),
                     "invalid_id_rejected": by_id[8]["result"]["isError"],
                     "invalid_pool_rejected": by_id[9]["result"]["isError"],
+                    "invalid_stage_rejected": by_id[11]["result"]["isError"],
                     "state_hash_unchanged": True,
                 }
                 cli_log_path.write_text(json.dumps(evidence_dump, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -764,10 +805,10 @@ def run_layer_cli_mcp(exe: pathlib.Path, results: list[CheckResult], out_dir: pa
                     case_id="MCP-01",
                     layer="cli",
                     category="real",
-                    title="MCP (--mcp) JSON-RPC 握手、5 工具只读排查与越界拦截实测",
+                    title="MCP (--mcp) JSON-RPC 握手、6 工具只读排查与越界拦截实测",
                     passed=True,
                     duration_ms=int((time.perf_counter() - t1) * 1000),
-                    evidence="initialize / ping / tools/list(5只读工具) / get_attempt / diagnose_failure 口径与 CLI 一致，非法参数返回 isError=true，零副作用",
+                    evidence="initialize / ping / tools/list(6只读工具) / get_attempt / diagnose_failure / list_prompts 口径与 CLI 一致，非法参数返回 isError=true，零副作用",
                     artifacts=[str(cli_log_path)],
                 ))
             except Exception as exc:
@@ -815,11 +856,37 @@ def stop_isolated_gui(proc: subprocess.Popen[bytes], cap_hwnd: int) -> int:
         raise RuntimeError("隔离 GUI 进程未能在 8 秒内响应 WM_CLOSE 优雅退出")
 
 
+def check_prompt_card(panel: int, index: int, key: str, body: str) -> None:
+    # 每次重新展开时列表会回到顶部。
+    for _ in range(max(0, index - 5)):
+        user32.SendMessageW(panel, WM_MOUSEWHEEL, (-120 & 0xffff) << 16, 0)
+    send_panel_msg(panel, 140, 100 + min(index, 5) * 88, WM_LBUTTONUP, delay=0.06)
+    copied = (read_clipboard() or "").replace("\r\n", "\n").strip()
+    assert copied == body, f"[{key}] 剪贴板内容不匹配"
+    assert not window_visible(panel), f"点击 [{key}] 后悬浮面板未自动收起"
+
+
+def check_prompt_copies(cap: int, panel: int, tabs: list[list[tuple[str, str]]]) -> list[str]:
+    checked = []
+    write_clipboard("HCUE_SENTINEL_BEFORE_COPY")
+    for tab, cards in enumerate(tabs):
+        l, t, r, b = ensure_panel_visible(cap, panel)
+        send_panel_msg(panel, 50 + tab * 84, b - t - 28, delay=0.08)
+        for index, (key, body) in enumerate(cards):
+            ensure_panel_visible(cap, panel)
+            check_prompt_card(panel, index, key, body)
+            checked.append(key)
+    l, t, r, b = ensure_panel_visible(cap, panel)
+    send_panel_msg(panel, 50, b - t - 28, delay=0.08)
+    return checked
+
+
 def run_layer_gui(exe: pathlib.Path, results: list[CheckResult], out_dir: pathlib.Path) -> None:
     gui_dir = out_dir / "gui"
     gui_dir.mkdir(parents=True, exist_ok=True)
     saved_clipboard = read_clipboard()
-    first_prompt = parse_first_prompt_body()
+    tabs = expected_prompt_tabs()
+    heights = [prompt_height(cards) for cards in tabs]
 
     try:
         # 场景 A：富状态交互全链路实测（提示词复制、五页签、预热开关、菜单、自动续跑、最近记录、详情、分支复制、丢弃副桌二次确认、优雅退出）
@@ -832,7 +899,7 @@ def run_layer_gui(exe: pathlib.Path, results: list[CheckResult], out_dir: pathli
                 t0 = time.perf_counter()
                 l, t, r, b = ensure_panel_visible(cap_hwnd, panel_hwnd)
                 w, h = r - l, b - t
-                assert (w, h) == (436, 550), f"需求页真实窗口尺寸异常: {(w, h)} != (436, 550)"
+                assert (w, h) == (436, heights[0]), f"需求页真实窗口尺寸异常: {(w, h)} != (436, {heights[0]})"
                 p1 = gui_dir / "01-tab0-prompts.png"
                 cap_sz = capture_window_png(panel_hwnd, p1)
                 results.append(CheckResult(
@@ -842,25 +909,34 @@ def run_layer_gui(exe: pathlib.Path, results: list[CheckResult], out_dir: pathli
                     [str(p1)],
                 ))
 
-                # GUI-02: 单击第一张提示词卡片 -> 核对真实系统剪贴板 + 面板自动收起
+                # GUI-02: 逐条核对剪贴板，覆盖第 7 条以后的滚动命中，并核验本地计数落盘与只读 CLI 回读。
                 t0 = time.perf_counter()
-                write_clipboard("HCUE_SENTINEL_BEFORE_COPY")
-                ensure_panel_visible(cap_hwnd, panel_hwnd)
-                send_panel_msg(panel_hwnd, 140, 100, WM_LBUTTONUP, delay=0.25)
-                copied = (read_clipboard() or "").replace("\r\n", "\n").strip()
-                assert copied == first_prompt, f"剪贴板内容不匹配: got={copied[:60]!r}"
-                assert not window_visible(panel_hwnd), "点击复制提示词后悬浮面板未自动收起"
+                checked = check_prompt_copies(cap_hwnd, panel_hwnd, tabs)
+                usage_path = work / "prompt-usage.json"
+                assert usage_path.is_file(), "点击提示词后未生成 prompt-usage.json"
+                usage_raw = usage_path.read_text(encoding="utf-8")
+                assert "HCUE_SENTINEL_BEFORE_COPY" not in usage_raw, "prompt-usage.json 不得包含剪贴板文本"
+                usage_obj = json.loads(usage_raw)
+                for key in checked:
+                    item = usage_obj["items"].get(key)
+                    assert item and item["total"] == 1 and item["composed"] == 0 and item["last_used_at"] > 0, f"[{key}] 计数异常: {item}"
+                uc, uo, ue, _ = run_cmd([str(meta["exe"]), "--diagnose", "list_prompts"], cwd=work)
+                assert uc == 0, f"GUI-02 回读 list_prompts 失败: {uo} {ue}"
+                u_diag = json.loads(uo)["result"]
+                by_key = {p["id"]: p["usage"] for p in u_diag["prompts"]}
+                for key in checked:
+                    assert by_key[key]["total"] == 1 and by_key[key]["uses_7d"] == 1, f"list_prompts [{key}] 统计不符: {by_key[key]}"
                 results.append(CheckResult(
-                    "GUI-02", "gui", "real", "单击提示词写入系统剪贴板并自动收起面板", True,
+                    "GUI-02", "gui", "real", "逐条点击提示词、滚动、核对剪贴板、自动收起并校验本地计数与只读回读", True,
                     int((time.perf_counter() - t0) * 1000),
-                    f"剪贴板精确匹配 [p01] 正文（{len(copied)} 字），面板可见性已切换为 False",
+                    f"剪贴板与 prompt-usage.json 及 list_prompts 精确匹配 {len(checked)} 条并逐次自动收起：{', '.join(checked)}",
                 ))
 
                 # GUI-03: 重新展开 + 五页签滑过即切 + 350ms 自动收起 + 再次展开页签记忆 + 真实高度校验
                 t0 = time.perf_counter()
                 tab_heights: dict[int, int] = {}
                 # 1) 用 WM_MOUSEMOVE 实测「滑过即切」（优化、验收）
-                for tab_idx, expected_h in [(1, 462), (2, 374)]:
+                for tab_idx, expected_h in [(1, heights[1]), (2, heights[2])]:
                     l, t, r, b = ensure_panel_visible(cap_hwnd, panel_hwnd)
                     send_panel_msg(panel_hwnd, 50 + tab_idx * 84, (b - t) - 28, WM_MOUSEMOVE, delay=0.08)
                     l, t, r, b = ensure_panel_visible(cap_hwnd, panel_hwnd)
@@ -870,7 +946,9 @@ def run_layer_gui(exe: pathlib.Path, results: list[CheckResult], out_dir: pathli
                 time.sleep(0.55)
                 auto_hid = not window_visible(panel_hwnd)
                 l, t, r, b = ensure_panel_visible(cap_hwnd, panel_hwnd)
-                assert (r - l, b - t) == (436, 374), f"重新展开未记忆上次页签(Tab 2): {(r-l, b-t)}"
+                assert (r - l, b - t) == (436, heights[2]), f"重新展开未记忆上次页签(Tab 2): {(r-l, b-t)}"
+                # 优化和验收页可能同高，按实际复制的内容确认页签身份。
+                check_prompt_card(panel_hwnd, 0, *tabs[2][0])
                 # 3) 用点击切到权益(4)与额度(3)，避免 TrackMouseEvent 干扰后续菜单/抽屉截图
                 for tab_idx, expected_h, shot_name in [
                     (4, 506, "02-tab4-benefits.png"),
@@ -1105,7 +1183,7 @@ def run_layer_gui(exe: pathlib.Path, results: list[CheckResult], out_dir: pathli
             )
             for pool_idx, pool_key, prefix in [(1, "gemini", "gemini-"), (2, "claude", "claude-")]:
                 proc, cap_hwnd, panel_hwnd = start_isolated_gui(
-                    run_exe, work, ["--open-model-sheet", str(pool_idx), str(spec_md)]
+                    run_exe, work, ["--freeze-quota", "--open-model-sheet", str(pool_idx), str(spec_md)]
                 )
                 try:
                     ensure_panel_visible(cap_hwnd, panel_hwnd)

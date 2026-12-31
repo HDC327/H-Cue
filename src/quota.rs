@@ -3,9 +3,11 @@ use crate::{atomic, R};
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 
+pub const FIVE_SECS: u64 = 5 * 3600;
 pub const WEEK_SECS: u64 = 7 * 24 * 3600;
 pub const STALE_SECS: u64 = 180;
 pub const PACE_FAST_GAP: f64 = 15.0;
+pub const WEEK_USABLE_FACTOR: f64 = 0.7;
 pub const LOW_THRESHOLD_PCT: u8 = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,6 +37,15 @@ impl ProviderId {
             ProviderId::Codex => "codex",
             ProviderId::Gemini => "gemini",
             ProviderId::Claude => "claude",
+        }
+    }
+
+    /// 1 个完整周额度大致对应的 5 小时满血窗口数量
+    pub fn week_to_five_ratio(self) -> f64 {
+        match self {
+            ProviderId::Codex => 5.5,
+            ProviderId::Gemini => 4.0,
+            ProviderId::Claude => 2.0,
         }
     }
 }
@@ -90,6 +101,25 @@ pub fn is_pace_fast(week_pct: u8, time_left_pct: Option<f64>) -> bool {
         Some(left) => (left - week_pct as f64) >= PACE_FAST_GAP,
         None => false,
     }
+}
+
+/// 剩余周时间按现实可用 5 小时窗口上限估算已难以花完剩余周额度时，提示抓紧用
+pub fn is_pace_surplus(id: ProviderId, q: &ProviderQuota, now: u64) -> bool {
+    let Some(wr) = q.week_reset.filter(|&t| t > now) else {
+        return false;
+    };
+    if q.week_pct == 0 || is_low_pool(q) || is_pace_fast(q.week_pct, week_time_left_pct(q.week_reset, now)) {
+        return false;
+    }
+    let needed_five = (q.week_pct as f64 / 100.0) * id.week_to_five_ratio();
+    let current_five = q.five_pct as f64 / 100.0;
+    let next_open = match q.five_reset {
+        Some(fr) if fr > now => fr,
+        _ => now.saturating_add(FIVE_SECS),
+    };
+    let future_windows = wr.saturating_sub(next_open) as f64 / FIVE_SECS as f64;
+    let usable_five = current_five + future_windows * WEEK_USABLE_FACTOR;
+    needed_five > usable_five
 }
 
 pub fn is_low_pool(q: &ProviderQuota) -> bool {
@@ -294,19 +324,21 @@ pub fn compute_smart_router(providers: &[ProviderSnapshot; 3], now: u64) -> Rout
     }
 
     let errored: Vec<&ProviderSnapshot> = providers.iter().filter(|p| p.error.is_some()).collect();
-    let active: Vec<(&ProviderSnapshot, ProviderQuota, bool, bool)> = providers.iter().filter_map(|p| {
+    let active: Vec<(&ProviderSnapshot, ProviderQuota, bool, bool, bool)> = providers.iter().filter_map(|p| {
         if p.error.is_some() {
             return None;
         }
         let q = p.quota?;
         let low = is_low_pool(&q);
         let fast = is_pace_fast(q.week_pct, week_time_left_pct(q.week_reset, now));
-        Some((p, q, low, fast))
+        let surplus = is_pace_surplus(p.id, &q, now);
+        Some((p, q, low, fast, surplus))
     }).collect();
 
-    let usable: Vec<_> = active.iter().filter(|(_, _, low, _)| !*low).copied().collect();
-    let low_list: Vec<_> = active.iter().filter(|(_, _, low, _)| *low).copied().collect();
-    let fast_list: Vec<_> = active.iter().filter(|(_, _, _, fast)| *fast).copied().collect();
+    let usable: Vec<_> = active.iter().filter(|(_, _, low, _, _)| !*low).copied().collect();
+    let low_list: Vec<_> = active.iter().filter(|(_, _, low, _, _)| *low).copied().collect();
+    let fast_list: Vec<_> = active.iter().filter(|(_, _, _, fast, _)| *fast).copied().collect();
+    let surplus_list: Vec<_> = usable.iter().filter(|(_, _, _, _, surplus)| *surplus).copied().collect();
 
     if usable.is_empty() {
         return RouterAdvice { level: RouterLevel::Danger, text: "编码池均吃紧 · 建议切至独立权益池".into() };
@@ -318,16 +350,24 @@ pub fn compute_smart_router(providers: &[ProviderSnapshot; 3], now: u64) -> Rout
         };
     }
 
-    let normal_pace: Vec<_> = usable.iter().filter(|(_, _, _, fast)| !*fast).copied().collect();
-    let candidates = if !normal_pace.is_empty() { &normal_pace } else { &usable };
-    let best = candidates
-        .iter()
-        .copied()
-        .max_by_key(|(_, q, _, _)| (q.five_pct, q.week_pct))
-        .unwrap();
+    let best = if !surplus_list.is_empty() {
+        surplus_list
+            .iter()
+            .copied()
+            .max_by_key(|(_, q, _, _, _)| (std::cmp::Reverse(q.week_reset.unwrap_or(u64::MAX)), q.week_pct, q.five_pct))
+            .unwrap()
+    } else {
+        let normal_pace: Vec<_> = usable.iter().filter(|(_, _, _, fast, _)| !*fast).copied().collect();
+        let candidates = if !normal_pace.is_empty() { &normal_pace } else { &usable };
+        candidates
+            .iter()
+            .copied()
+            .max_by_key(|(_, q, _, _, _)| (q.five_pct, q.week_pct))
+            .unwrap()
+    };
 
     if !low_list.is_empty() || !fast_list.is_empty() {
-        let (warn_p, _, is_low, _) = if !low_list.is_empty() { low_list[0] } else { fast_list[0] };
+        let (warn_p, _, is_low, _, _) = if !low_list.is_empty() { low_list[0] } else { fast_list[0] };
         let reason = if is_low { "偏低" } else { "偏快" };
         if best.0.id != warn_p.id {
             return RouterAdvice {
@@ -348,8 +388,15 @@ pub fn compute_smart_router(providers: &[ProviderSnapshot; 3], now: u64) -> Rout
         };
     }
 
+    if !surplus_list.is_empty() {
+        return RouterAdvice {
+            level: RouterLevel::Ok,
+            text: format!("{} 临近周重置 · 建议优先抓紧用", best.0.id.name()),
+        };
+    }
+
     let all_abundant = active.len() == 3
-        && active.iter().all(|(_, q, low, fast)| !low && !fast && q.five_pct > 50 && q.week_pct > 50);
+        && active.iter().all(|(_, q, low, fast, _)| !low && !fast && q.five_pct > 50 && q.week_pct > 50);
     if all_abundant {
         return RouterAdvice { level: RouterLevel::Ok, text: "三家额度充裕 · 优先用已预热池".into() };
     }
@@ -577,5 +624,66 @@ mod tests {
         assert_eq!(decoded, full);
         assert!(full.is_stale(1500 + 181));
         assert!(!full.is_stale(1500 + 180));
+    }
+
+    #[test]
+    fn surplus_detection_uses_provider_ratios_and_is_mutually_exclusive_with_fast_or_low() {
+        let now = 1_000_000;
+        assert_eq!(ProviderId::Codex.week_to_five_ratio(), 5.5);
+        assert_eq!(ProviderId::Gemini.week_to_five_ratio(), 4.0);
+        assert_eq!(ProviderId::Claude.week_to_five_ratio(), 2.0);
+
+        // 刚开新的一周（剩 6 天），满额不误报
+        let fresh = ProviderQuota { five_pct: 100, five_reset: None, week_pct: 100, week_reset: Some(now + 6 * 86400) };
+        for id in ProviderId::ALL {
+            assert!(!is_pace_surplus(id, &fresh, now));
+        }
+
+        // 最后 1 小时、5h 满血、周剩 20%：Codex 需 1.1 窗 > 1.0 触发；Gemini(0.8) 与 Claude(0.4) 1 窗能花完不触发
+        let last_hour = ProviderQuota { five_pct: 100, five_reset: None, week_pct: 20, week_reset: Some(now + 3600) };
+        assert!(is_pace_surplus(ProviderId::Codex, &last_hour, now));
+        assert!(!is_pace_surplus(ProviderId::Gemini, &last_hour, now));
+        assert!(!is_pace_surplus(ProviderId::Claude, &last_hour, now));
+
+        // 剩 20 小时、5h 满血、周剩 80%：Codex(4.4) 与 Gemini(3.2) > 3.1 触发；Claude(1.6) <= 3.1 不触发
+        let twenty_hours = ProviderQuota { five_pct: 100, five_reset: None, week_pct: 80, week_reset: Some(now + 20 * 3600) };
+        assert!(is_pace_surplus(ProviderId::Codex, &twenty_hours, now));
+        assert!(is_pace_surplus(ProviderId::Gemini, &twenty_hours, now));
+        assert!(!is_pace_surplus(ProviderId::Claude, &twenty_hours, now));
+
+        // Claude 剩 12 小时、5h 满血、周剩 100%：needed=2.0 > usable=1.98 触发
+        let claude_tight = ProviderQuota { five_pct: 100, five_reset: None, week_pct: 100, week_reset: Some(now + 12 * 3600) };
+        assert!(is_pace_surplus(ProviderId::Claude, &claude_tight, now));
+
+        // 低额度（<=15%）绝不触发抓紧用
+        let low = ProviderQuota { five_pct: 10, five_reset: Some(now + 3600), week_pct: 15, week_reset: Some(now + 7200) };
+        assert!(!is_pace_surplus(ProviderId::Codex, &low, now));
+    }
+
+    #[test]
+    fn smart_router_prioritizes_surplus_pool_nearing_reset() {
+        let now = 1_000_000;
+        let far_reset = Some(now + 5 * 86400);
+        let soon_reset = Some(now + 20 * 3600);
+
+        // 即使三家额度都很充裕，Codex 临近周重置且抓紧用时优先推荐它
+        let pools = [
+            snap(ProviderId::Codex, 75, 80, soon_reset),
+            snap(ProviderId::Gemini, 95, 95, far_reset),
+            snap(ProviderId::Claude, 90, 90, far_reset),
+        ];
+        let advice = compute_smart_router(&pools, now);
+        assert_eq!(advice.level, RouterLevel::Ok);
+        assert_eq!(advice.text, "Codex 临近周重置 · 建议优先抓紧用");
+
+        // Gemini 偏快时，优先建议切换到快过期的 Codex 而非剩更多的 Claude
+        let fast_with_surplus = [
+            snap(ProviderId::Codex, 70, 80, soon_reset),
+            snap(ProviderId::Gemini, 60, 40, far_reset),
+            snap(ProviderId::Claude, 95, 95, far_reset),
+        ];
+        let advice2 = compute_smart_router(&fast_with_surplus, now);
+        assert_eq!(advice2.level, RouterLevel::Warn);
+        assert_eq!(advice2.text, "Gemini 偏快 · 建议切 Codex · 生图走权益");
     }
 }

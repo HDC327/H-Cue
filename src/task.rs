@@ -5,6 +5,7 @@ pub mod sessions;
 pub mod trace;
 pub mod diagnostics;
 mod discovery;
+pub mod owner;
 use models::ModelPref;
 use sessions::Session;
 use crate::{
@@ -245,7 +246,8 @@ impl Scheduler {
              if t.status==Running{
                if let Some(h)=trace::read(root,&t.id).filter(|h|trace::recent(h)["events"][0][0].as_u64().is_some_and(|a|a>=t.attempt_at)){
                 trace::attach(t,&h);
-                if h["summary"]=="已完成" || (h["summary"]=="本轮完成" && t.spec_path.is_none()){
+                if h["summary"]==trace::REPLIED {t.branch.clear();t.status=Done;t.worktree_path=None;t.unread=true;}
+                else if h["summary"]=="已完成" || (h["summary"]=="本轮完成" && t.spec_path.is_none()){
                  t.status=Done;t.worktree_path=None;t.unread=true;
                 }else{t.fail(trace::UNCERTAIN)}
                }else{t.fail(trace::UNCERTAIN)}
@@ -274,6 +276,7 @@ impl Scheduler {
     }
     fn save(&mut self) -> R<()> {
         self.update_reservations();
+        if self.consumed.len()>2048 {self.consumed.drain(..self.consumed.len()-2048);}
         let mut v = json!({
             "version": 2,
             "auto_since": self.since,
@@ -442,7 +445,14 @@ impl Scheduler {
              t.fire_at=at.saturating_add(120); t.summary="等周额度恢复".into();t.retries=0;t.retry_at=0;return;
            }
           }
-          if t.fire_at==0&&eligible(v,false){t.fire_at=now;}
+          // A high percentage alone is not evidence of a reset.
+          if t.fire_at==0 && v.five_reset.is_none() && v.five_pct==100 && v.week_pct>0 {
+              t.fire_at=now.saturating_add(120);
+              t.summary="等额度恢复".into();
+              t.retry_at=0;
+              t.retries=0;
+              return;
+          }
         }
         if t.fire_at == 0 {
             if let Ok(at) = trigger(q.as_ref().ok().copied(), now) {
@@ -511,7 +521,7 @@ impl Scheduler {
             trace::attach(t,&h);
         }
         match result {
-            Err(e) if e==trace::BUSY && t.conflicts<3=>{
+            Err(e) if matches!(e.as_str(),trace::BUSY|owner::MODEL_CONFLICT) && t.conflicts<3=>{
                 t.chain=was_chain;t.conflicts+=1;t.retry_at=now+60;t.summary="占用，稍后复核".into();
                 if t.worktree_path.is_some(){t.status=Paused;t.resume_opt_in=true;}else{t.status=Armed;}
             }
@@ -527,7 +537,8 @@ impl Scheduler {
                     t.resume_opt_in=true;t.automatic=true;
                 }
             }
-            Ok(runner::Exit::Complete) => {
+            Ok(out @ (runner::Exit::Complete|runner::Exit::Reply)) => {
+                if out==runner::Exit::Reply { t.branch.clear(); }
                 t.status = Done;t.summary.clear();
                 t.unread = true;
                 t.worktree_path = None;
@@ -579,7 +590,7 @@ impl Scheduler {
               if let Some(t)=self.pools[pool].iter_mut().find(|t|t.id==w.id&&t.status==Running){
                if let Some(v)=trace::read(&self.root,&w.id).filter(|v|trace::recent(v)["events"][0][0].as_u64().is_some_and(|at|at>=t.attempt_at)){
                 let label=v["summary"].as_str().unwrap_or("");
-                if matches!(label,trace::STARTED|trace::NEW_STARTED)&&t.summary!=label{
+                if matches!(label,trace::STARTED|trace::NEW_STARTED|owner::QUEUED|owner::OBSERVING)&&t.summary!=label{
                   trace::attach(t,&v);t.summary=label.into();changed=true;
                 }
                }

@@ -227,6 +227,10 @@ impl Sheet {
                     DraftTarget::Resume { old: None, .. } => "额度回满 2 分钟后在原项目继续该对话",
                 };
                 self.rows.push(("执行方式".into(), mode_note.into(), Act::None));
+                if let DraftTarget::Resume{session,..}=&d.target {
+                    self.rows.push(("原客户端占用时，需保持以下设置才能接力".into(),
+                        models::format_task_model(&session.model,&session.effort),Act::None));
+                }
                 let confirm_label = match &d.target {
                     DraftTarget::Resume { old: Some(_), .. } => "确认绑定",
                     _ => "确认预约",
@@ -368,7 +372,7 @@ impl App {
         );
         s.row(
             "不会接管主动停止、等待确认或状态不明的对话",
-            "对话被占用时有限复核，不强行抢占。",
+            "占用时优先交给原客户端，设置不符则等待。",
             Act::None,
         );
         s.row(
@@ -388,8 +392,12 @@ impl App {
         let root = self.root.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let previous=old.as_ref().and_then(|id|self.scheduler.pools[p].iter().find(|t|&t.id==id)).cloned();
         s.scan = Some((
-            thread::spawn(move || task::sessions::list(&root, p, None, dir.as_deref(), &flag)),
+            thread::spawn(move || match previous {
+                Some(t)=>task::sessions::rebind_list(&root,&t,&flag),
+                None=>task::sessions::list(&root,p,None,dir.as_deref(),&flag),
+            }),
             stop,
             old,
         ));
@@ -468,7 +476,7 @@ impl App {
                 }
                 _ => s.hint = "读取失败，请确认客户端可用并已登录".into(),
             }
-            s.button("按目录筛选", Act::Filter);
+            if old.is_none(){s.button("按目录筛选", Act::Filter);}
             changed = true;
         }
         if s.model_scan.as_ref().is_some_and(|x| x.0.is_finished()) {
@@ -479,6 +487,10 @@ impl App {
                 d.loading = false;
                 match worker.join() {
                     Ok(Ok(list)) => {
+                        let pref=match &d.target {
+                            DraftTarget::Resume {session,..} if !session.model.is_empty()=>models::ModelPref{model:session.model.clone(),effort:session.effort.clone()},
+                            _=>pref,
+                        };
                         let (mi, ei) = models::pick_initial(&list, &pref);
                         d.models = list;
                         d.model_idx = mi;

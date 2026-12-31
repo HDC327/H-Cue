@@ -13,6 +13,7 @@ use windows_sys::Win32::{
 #[derive(Debug,PartialEq)]
 pub(super) enum Exit {
     Complete,
+    Reply,
     Limited(String),
 }
 const TIMEOUT: Duration = Duration::from_secs(45 * 60);
@@ -212,13 +213,24 @@ fn commit_manifest(wt: &Path, t: &Task) -> R<()> {
     fs::remove_file(manifest).map_err(|_| "提交清单清理失败")?;
     Ok(())
 }
-fn finish(t: &Task, base: &str) -> R<()> {
+// Recognize only an explicit contract. A generic "done" must never turn
+// a failed development task into a successful one.
+fn reply_target(doc:&str)->Option<&str>{
+    let line=doc.trim_start_matches('\u{feff}').trim();
+    let expected=line.strip_prefix("Say ").or_else(||line.strip_prefix("Reply "))
+        .and_then(|s|s.strip_suffix(" only. No tools.").or_else(||s.strip_suffix(" only.")))
+        .or_else(||line.strip_prefix("只回复").map(|s|s.trim_end_matches('。')))
+        .or_else(||line.strip_prefix("<!-- hcue:reply-only -->"))?.trim();
+    (!expected.is_empty() && expected.chars().count()<=128 && !expected.contains(['\n','\r'])).then_some(expected)
+}
+fn finish(t: &Task, base: &str, reply:bool) -> R<()> {
     let wt = owned(t)?;
-    if git(wt, &["rev-parse", "HEAD"])? == base {
+    if !reply && git(wt, &["rev-parse", "HEAD"])? == base {
         commit_manifest(wt, t)?;
     }
     let tip = git(wt, &["rev-parse", "HEAD"])?;
-    if tip == base || git(&t.repo_root, &["rev-parse", &t.branch])? != tip {
+    if reply && tip!=base {return Err("纯回复任务产生了提交，请检查".into())}
+    if (!reply && tip == base) || git(&t.repo_root, &["rev-parse", &t.branch])? != tip {
         return Err("没有新提交，保留副桌".into());
     }
     let doc = spec_name(t);
@@ -242,16 +254,24 @@ fn finish(t: &Task, base: &str) -> R<()> {
             }
         }
     }
+    if reply && !git(wt,&["status","--porcelain","--ignored","--untracked-files=all"])?.is_empty(){
+        return Err("纯回复任务修改了文件，保留副桌".into())
+    }
     // Never force-remove uncommitted work on a successful receipt.
     git(
         &t.repo_root,
         &["worktree", "remove", wt.to_str().ok_or("路径异常")?],
     )
     .map_err(|_| "副桌未清理，请检查未提交改动")?;
+    if reply {
+        // Delete only the empty ref, guarded by its original object id.
+        git(&t.repo_root,&["update-ref","-d",&format!("refs/heads/{}",t.branch),base])
+            .map_err(|_|"纯回复已完成，空分支未清理")?;
+    }
     Ok(())
 }
 
-fn command(pool: usize, t: &Task, resume: bool) -> R<Command> {
+fn prompt_for(t:&Task,resume:bool)->String {
     let mut prompt: String = if resume {
         "额度已恢复，请从上次中断处继续完成剩余步骤并汇报结果。不要推送或合并。".into()
     } else {
@@ -261,8 +281,22 @@ fn command(pool: usize, t: &Task, resume: bool) -> R<Command> {
         prompt.push_str(&format!(r#" 若沙箱限制 Git 索引写入，且所有开发与验收已通过，可以改在当前目录创建 .hcue-{}.json，内容严格为 {{"verified":true,"files":["成果相对路径"]}}，明确列全需提交的文件（不列目录），由 H-Cue 代为本地提交。未验收通过或有其他阻塞时禁止创建此文件。"#,t.id));
         prompt.push_str("本次为无头运行，Git 写入受限，请优先使用上述清单提交，不要调用 git add 或 git commit。仅文本任务使用文件读写工具读回文件验收，避免调用终端。");
     }
+    prompt
+}
+fn command(pool: usize, t: &Task, resume: bool, expected:Option<&str>) -> R<Command> {
+    let prompt=if let Some(answer)=expected {
+        format!("仅原样回复下列文本，不要使用任何工具或修改文件。只输出引号内的文本内容。\n{}",json!(answer))
+    } else {prompt_for(t,resume)};
     let mut cmd = if pool == 0 {
         let mut c = Command::new(prewarm::executable()?);
+        // A standalone CLI has its own Windows sandbox. Desktop IPC handles
+        // belong to the host turn and cannot provision a child CLI runtime.
+        for key in ["CODEX_APP_RUNTIME_CLI_PATH","CODEX_APP_TOOLS_PIPE_PATH",
+            "CODEX_MCP_PARENT_BINDING","CODEX_MCP_PARENT_PID","CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+            "CODEX_THREAD_ID","CODEX_SESSION_ID","CODEX_TOOL_CALL_ID","CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY",
+            "CODEX_WINDOWS_REGISTERED_CORE"] {
+            c.env_remove(key);
+        }
         c.arg("exec");
         if resume {
             c.arg("resume");
@@ -274,7 +308,7 @@ fn command(pool: usize, t: &Task, resume: bool) -> R<Command> {
             }
             c.args(["--json", &t.session, &prompt]);
         } else {
-            c.args(["--sandbox", "workspace-write"]);
+            c.args(["--sandbox", if expected.is_some(){"read-only"}else{"workspace-write"}]);
             if !t.model.is_empty() {
                 c.args(["-m", &t.model]);
             }
@@ -292,7 +326,7 @@ fn command(pool: usize, t: &Task, resume: bool) -> R<Command> {
         if resume {
             c.args(["--conversation", &t.session]);
         } else {
-            c.args(["--mode", "auto"]);
+            c.args(["--mode", if expected.is_some(){"plan"}else{"auto"}]);
         }
         c.args([
             "-p",
@@ -345,6 +379,7 @@ impl Job {
 
 #[derive(Default)]
 struct Receipt {
+ answer:String, used_tool:bool,
  session:String, started:bool, done:bool, quota:bool, login:bool, occupied:bool,
  denied:bool, transient:bool, mismatch:bool, provisioning:bool,
 }
@@ -363,10 +398,19 @@ impl Receipt{
  self.mismatch|=!self.session.is_empty() && self.session!=id;
  self.session=id.into();
  }
+ if matches!(event,"item.started"|"item.completed") {
+     match v["item"]["type"].as_str(){
+        Some("agent_message") if event=="item.completed"=>self.answer=v["item"]["text"].as_str().unwrap_or("").into(),
+        Some("error"|"reasoning"|"agent_message")=>{},
+        _=>self.used_tool=true,
+     }
+ }
+ if event=="step_update" && v["step_update"]["step_type"]=="tool"{self.used_tool=true}
  match event {
  "turn.started"|"step_update"=>self.started=true,
  "turn.completed"=>{self.done=true;self.quota=false;},
  "result" if v["result"]["status"]=="SUCCESS"=>{
+ self.answer=v["result"]["response"].as_str().unwrap_or("").into();
  self.denied=v["result"]["denied_actions"].as_array().is_some_and(|a|!a.is_empty());
  self.done=true;self.quota=false;
  }
@@ -451,7 +495,7 @@ fn execute(cmd:&mut Command, mut log:&fs::File,stop:&AtomicBool,timeout:Duration
  if code.is_none(){code=child.try_wait().map_err(|_|"进程状态异常")?}
  }
  let code=code.unwrap();
- if let Some(tr)=tr{tr.code(code.code().unwrap_or(-1));tr.provisioning=r.provisioning;}
+ if let Some(tr)=tr{tr.code(code.code().unwrap_or(-1));tr.provisioning=r.provisioning;tr.answer=std::mem::take(&mut r.answer);tr.used_tool=r.used_tool;}
  r.finish(code.success())
 }
 #[cfg(test)]
@@ -478,6 +522,7 @@ pub(super) fn run(root: &Path, pool: usize, t: &Task, resume: bool, stop: &Atomi
     tr.event("额度复核通过")?;
     let out=run_attempt(root,pool,t,resume,stop,&mut tr);
     let summary=match &out {
+     Ok(Exit::Reply)=>trace::REPLIED,
      Ok(Exit::Complete) if t.spec_path.is_some()=>"已完成",
      Ok(Exit::Complete)=>"本轮完成",
      Ok(Exit::Limited(_))=>"已限流暂停",
@@ -505,7 +550,7 @@ fn run_attempt(root:&Path,pool:usize,t:&Task,resume:bool,stop:&AtomicBool,tr:&mu
         if stop.load(Ordering::Acquire) {
             return Err("已中止".into());
         }
-        let mut cmd = command(pool, t, resume)?;
+
         if !resume {
             prepare(t)?;
         }
@@ -519,13 +564,26 @@ fn run_attempt(root:&Path,pool:usize,t:&Task,resume:bool,stop:&AtomicBool,tr:&mu
         } else {
             t.base.clone()
         };
+        let doc=t.spec_path.as_ref().and_then(|_|{
+            let p=cwd.join(spec_name(t));
+            if fs::metadata(&p).ok()?.len()>4096{return None}
+            fs::read_to_string(p).ok()
+        });
+        let expected=doc.as_deref().and_then(reply_target);
+        let mut cmd=command(pool,t,resume,expected)?;
         cmd.current_dir(cwd);
         if resume {
             sessions::check(root,pool,t,cwd,stop)?;
             tr.event("目标复核通过")?;
         }
         tr.event("准备发送")?;
-        let exit = execute(&mut cmd,&file,stop,TIMEOUT,Some(tr),t.spec_path.is_some())?;
+        let exit = match execute(&mut cmd,&file,stop,TIMEOUT,Some(tr),t.spec_path.is_some()) {
+            Err(e) if e==trace::BUSY && pool==0 && resume && t.spec_path.is_none() && !tr.started=>{
+                tr.event("已有写入方，尝试原客户端")?;
+                owner::deliver(root,t,cwd,&prompt_for(t,true),stop,tr)?
+            }
+            result=>result?,
+        };
         if matches!(exit, Exit::Limited(_)) {
             if !tr.session.is_empty(){
              if let Ok(list)=sessions::list(root,pool,Some(&tr.session),None,stop){
@@ -537,11 +595,17 @@ fn run_attempt(root:&Path,pool:usize,t:&Task,resume:bool,stop:&AtomicBool,tr:&mu
         if t.spec_path.is_none()&&tr.provisioning{return Err("运行服务异常，请核实".into())}
         if t.spec_path.is_some() {
             tr.event("本轮完成")?;
-            finish(t, &base).map_err(|e|if tr.provisioning && e.starts_with("没有新提交"){"运行服务不可用，未提交".to_string()}else{e})?
+            if let Some(answer)=expected{
+                if tr.answer.trim()!=answer || tr.used_tool{return Err("纯回复不匹配或使用了工具".into())}
+                finish(t,&base,true)?;
+                return Ok(Exit::Reply)
+            }
+            finish(t, &base,false).map_err(|e|if tr.provisioning && e.starts_with("没有新提交"){"运行服务不可用，未提交".to_string()}else{e})?
         }
         Ok(exit)
     })();
     let summary = match &result {
+        Ok(Exit::Reply)=>trace::REPLIED,
         Ok(Exit::Complete) => "完成",
         Ok(Exit::Limited(_)) => "限流暂停",
         Err(e) => e,
@@ -555,6 +619,16 @@ fn run_attempt(root:&Path,pool:usize,t:&Task,resume:bool,stop:&AtomicBool,tr:&mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_explicit_reply_specs_can_skip_git_commit(){
+        assert_eq!(reply_target("Say B only. No tools."),Some("B"));
+        assert_eq!(reply_target("只回复 OK。"),Some("OK"));
+        assert_eq!(reply_target("Build a feature. Say B only. No tools."),None);
+        assert_eq!(reply_target("只回复 OK\n修改文件"),None);
+        let mut r=Receipt::default();
+        r.push(br#"{"type":"item.completed","item":{"type":"tool_call"}}"#,false);
+        assert!(r.used_tool);
+    }
     #[test]
     fn error_receipts_ignore_task_content_and_bound_long_lines() {
         let mut r=Receipt::default();
@@ -643,10 +717,10 @@ mod tests {
     fn command_uses_user_selected_model_and_never_falls_back_to_prewarm_model() {
         let mut t = super::super::tests::example("1");
         t.spec_path = Some(t.repo_root.join("spec.md"));
-        assert!(command(1, &t, false).is_err());
+        assert!(command(1, &t, false,None).is_err());
         t.model = "gemini-4-neon-high".into();
         if agy::executable().is_ok() {
-            let cmd = command(1, &t, false).unwrap();
+            let cmd = command(1, &t, false,None).unwrap();
             let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
             assert!(args.windows(2).any(|w| w == ["--model", "gemini-4-neon-high"]));
             assert!(args.windows(2).any(|w| w == ["--mode", "auto"]));
@@ -656,11 +730,13 @@ mod tests {
         t.effort = "xhigh".into();
         t.session = "01a2bf57-20f0-75c0-ba14-26065a08f73c".into();
         if prewarm::executable().is_ok() {
-            let cmd = command(0, &t, false).unwrap();
+            let cmd = command(0, &t, false,None).unwrap();
             let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(cmd.get_envs().any(|(k,v)|k=="CODEX_APP_RUNTIME_CLI_PATH"&&v.is_none()));
+            assert!(args.windows(2).any(|w| w==["--sandbox","workspace-write"]));
             assert!(args.windows(2).any(|w| w == ["-m", "gpt-6.3-astra"]));
             assert!(args.windows(2).any(|w| w == ["-c", "model_reasoning_effort=\"xhigh\""]));
-            let rcmd = command(0, &t, true).unwrap();
+            let rcmd = command(0, &t, true,None).unwrap();
             let rargs: Vec<_> = rcmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
             assert_eq!(rargs[0], "exec");
             assert_eq!(rargs[1], "resume");

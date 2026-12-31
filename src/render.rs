@@ -525,6 +525,7 @@ unsafe fn draw_quota_body(
         let low = quota::is_low_pool(&q);
         let t_left = quota::week_time_left_pct(q.week_reset, now);
         let fast = quota::is_pace_fast(q.week_pct, t_left);
+        let surplus = quota::is_pace_surplus(id, &q, now);
         let track_x = 66;
         let track_w = 176;
         let meta_x = 248;
@@ -544,7 +545,7 @@ unsafe fn draw_quota_body(
 
         // 本周行
         let yw = y + 66;
-        let week_color = if fast || low { AMBER } else { CYAN };
+        let week_color = if fast || low { AMBER } else if surplus { GREEN } else { CYAN };
         s.text("本周", 22, yw, 42, 18, 12, false, MUTED, false);
         s.round(track_x, yw + 6, track_w, 6, 3.0, TRACK);
         if q.week_pct > 0 {
@@ -561,6 +562,11 @@ unsafe fn draw_quota_body(
             let fast_w = s.measure("偏快", 12, false);
             s.text_aligned(&prefix, meta_x, yw, (meta_w - fast_w).max(0), 18, 12, false, MUTED, DT_RIGHT);
             s.text_aligned("偏快", meta_x + meta_w - fast_w, yw, fast_w + 2, 18, 12, false, AMBER, DT_RIGHT);
+        } else if surplus {
+            let prefix = format!("剩 {}% · {} · ", q.week_pct, week_day);
+            let tag_w = s.measure("抓紧用", 12, false);
+            s.text_aligned(&prefix, meta_x, yw, (meta_w - tag_w).max(0), 18, 12, false, MUTED, DT_RIGHT);
+            s.text_aligned("抓紧用", meta_x + meta_w - tag_w, yw, tag_w + 2, 18, 12, false, GREEN, DT_RIGHT);
         } else {
             let w_meta = format!("剩 {}% · {}", q.week_pct, week_day);
             s.text_aligned(&w_meta, meta_x, yw, meta_w, 18, 12, false, MUTED, DT_RIGHT);
@@ -834,7 +840,7 @@ unsafe fn draw_task(s:&mut Surface,t:&Task,y:i32,p:usize,row:usize,waiting:bool,
     let over=hover==Hit::TaskAction(p,row,false);
     let (bg,color,label,action)=match t.status {
         Armed=>(0x2b2f39,0x8b9cff,if waiting || t.chain && t.summary.is_empty() {"顺延待发"}else{t.label()},"取消"),
-        Running=>(0x2b3146,0x8b9cff,t.label(),"中止"),
+        Running=>(0x2b3146,0x8b9cff,t.label(),if t.label()==promptbox_rust::task::owner::OBSERVING {"脱离"}else{"中止"}),
         Paused=>(0x35322d,AMBER,t.label(),"×"),
         Done=>(if hover==Hit::CopyBranch(p,row){0x304248}else{0x28363b},CYAN,
                t.label(),"清除"),
@@ -847,7 +853,7 @@ unsafe fn draw_task(s:&mut Surface,t:&Task,y:i32,p:usize,row:usize,waiting:bool,
     s.round(66,y+3,41,17,3.,if new{0x2a3a44}else{0x3d382b});
     s.text(if new{"新任务"}else{"续跑"},66,y,41,23,11,false,if new{CYAN}else{AMBER},true);
     let end=if t.status==Paused{317}else{368};
-    let sub=if t.status==Done && new {
+    let sub=if t.status==Done && new && !t.branch.is_empty() {
         // Short timestamp in the row, full collision-safe ref on click.
         let short=t.branch.strip_prefix("hcue/").and_then(|b|b.get(4..13));
         match short {Some(s)=>format!("{label} · hcue/{s}"),None=>format!("{label} · {}",t.branch)}

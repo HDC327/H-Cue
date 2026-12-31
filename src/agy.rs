@@ -202,3 +202,15 @@ mod tests {
  }
  #[test] fn snapshot_roundtrip(){let p=q(0.1,0.9,Some(100));assert_eq!(decode(&encode(p)),Some(p));assert!(decode("garbage").is_none());}
 }
+
+#[test]
+#[ignore="Signed-in CLI, one isolated minimal ping per AGY pool"]
+fn live_agy_ping(){
+ let root=std::env::temp_dir().join(format!("hcue-check-{}",crate::unique_id()));
+ fs::create_dir(&root).unwrap();
+ for i in 0..2{
+ let r=ping(&executable().unwrap(),&root,i,&AtomicBool::new(false)).unwrap();
+ println!("{} real ping OK; input={} cached={} output={} thinking={}",NAMES[i],r.input_tokens,r.cache_read_tokens,r.output_tokens,r.thinking_tokens);
+ }
+ fs::remove_dir_all(root).unwrap();
+}

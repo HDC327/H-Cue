@@ -501,6 +501,9 @@ impl App {
                 let existing = if shift { native::read_clipboard_text(self.panel) } else { None };
                 let (content, composed) = bank::compose_clipboard(existing.as_deref(), &self.items[i].body, shift);
                 if native::clipboard(self.panel, &content).is_ok() {
+                    if let Err(e) = bank::usage::record(&self.root, &self.items[i].id, composed, prewarm::now()) {
+                        native::log("usage-error", &format!("{}: {e}", self.items[i].id));
+                    }
                     self.set_status(if composed { "已拼装并复制" } else { "已复制" }, true, true);
                     self.hide();
                 } else {
@@ -1129,6 +1132,29 @@ unsafe fn render_diagnostics(out_dir: &std::path::Path) -> R<String> {
     let mut s = render::panel(&err_data, native::local_weekday_reset)?;
     s.png(&out_dir.join("diagnostic-quota-error-refill.png"))?;
 
+    // 周额度临近重置「抓紧用」场景
+    let mut surplus_snap = QuotaSnapshot::empty();
+    surplus_snap.updated_at = now;
+    surplus_snap.providers[0].apply_quota(ProviderQuota { five_pct: 100, five_reset: None, week_pct: 82, week_reset: Some(now + 20 * 3600) }, now);
+    surplus_snap.providers[1].apply_quota(ProviderQuota { five_pct: 78, five_reset: Some(now + 7200), week_pct: 85, week_reset: Some(now + 5 * 86400) }, now);
+    surplus_snap.providers[2].apply_quota(ProviderQuota { five_pct: 100, five_reset: None, week_pct: 100, week_reset: Some(now + 11 * 3600) }, now);
+    let surplus_data = PanelData {
+        items: &prompts,
+        benefits: &benefits,
+        tab: TAB_QUOTA,
+        scroll: 0,
+        hover: Hit::None,
+        busy: false,
+        status: "刚刚更新",
+        status_accent: true,
+        pools:&Default::default(), menu:None, auto:false,sheet:None,quota: &surplus_snap,
+        warm_enabled: [true, true, true],
+        refilled_ack: true,
+        now,
+    };
+    let mut s = render::panel(&surplus_data, native::local_weekday_reset)?;
+    s.png(&out_dir.join("diagnostic-quota-surplus.png"))?;
+
     // 导出五态胶囊灯
     for (name, st) in [
         ("active",CapsuleState::TaskActive),
@@ -1337,8 +1363,14 @@ fn main() {
             SetTimer(a.cap,TASK_TIMER,400,None);
             if a.warm_enabled { a.schedule_warm(0); }
             if a.agy_mask != 0 { a.schedule_agy(0); }
+            #[cfg(feature = "diagnostics")]
+            let freeze_quota = args.iter().any(|x| x == "--freeze-quota");
+            #[cfg(not(feature = "diagnostics"))]
+            let freeze_quota = false;
             // 启动时对未开启预热的一侧执行只读查询，避免与立即触发的预热线程重复拉起同一 CLI
-            a.refresh_quotas_selective(false, !a.warm_enabled, a.agy_mask != 3);
+            if !freeze_quota {
+                a.refresh_quotas_selective(false, !a.warm_enabled, a.agy_mask != 3);
+            }
             a.schedule_refresh_timer();
             #[cfg(feature = "diagnostics")]
             if let Some(idx) = args.iter().position(|x| x == "--open-model-sheet") {

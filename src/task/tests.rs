@@ -161,7 +161,7 @@ fn auto_discovery_respects_since_dedup_filters_and_disable() {
     let mut s = Scheduler::load(&root);
     s.auto(true, 1000).unwrap();
     let mk = |id: &str, turn: &str, cwd: PathBuf, at: u64, state: &'static str| sessions::Session {
-        id: id.into(), turn: turn.into(), cwd, at, state, modified: String::new(), title: "测试会话标题".into(),
+        id: id.into(), turn: turn.into(), cwd, at, state, modified: String::new(), title: "测试会话标题".into(), ..Default::default()
     };
     let good_id = "01a2bf57-20f0-75c0-ba14-26065a08f73c";
     let good_turn = "01a2bf57-244c-7bb2-bfc0-5f2bc0cd20a2";
@@ -325,4 +325,162 @@ fn live_md(pool:usize,chain:bool){
  assert_eq!(fs::read_to_string(repo.join("keep.txt")).unwrap(),"local-only");
  assert!(!runner::worktree(&t.id).exists());
  println!("verified branch={} file=proof.txt commits=1 token_match=true original_unchanged=true worktree_removed=true",t.branch);
+}
+
+#[test]
+fn opted_in_resume_binds_reset_even_if_balance_looks_high() {
+    let mut s=scheduler();
+    let t=&mut s.pools[0][0];
+    t.status=Paused;
+    t.resume_opt_in=true;
+    t.fire_at=0;
+    // No CLI may be invoked in this test.
+    s.root=std::env::temp_dir().join(unique_id()); // non-existent root also blocks sends on regression
+    s.checked(0,0,Ok(quota(96,23,Some(1000))),400);
+    assert_eq!(s.pools[0][0].fire_at,1120);
+    assert_eq!(s.pools[0][0].status,Paused);
+    assert!(s.workers[0].is_none());
+}
+#[test]
+fn unavailable_repo_retries_after_restart_without_duplicate() {
+    let root=std::env::temp_dir().join(unique_id());
+    fs::create_dir_all(&root).unwrap();
+    let repo=root.join("offline");
+    let mut s=Scheduler::load(&root);
+    s.auto(true,100).unwrap();
+    let item=Session{id:"00000000-0000-0000-0000-000000000001".into(),turn:"00000000-0000-0000-0000-000000000002".into(),cwd:repo.clone(),at:111,state:sessions::LIMITED,..Default::default()};
+    s.discover(vec![item.clone()],120);
+    assert!(s.discovery_error.is_some());
+    assert!(std::process::Command::new("git").args(["init","-q"]).arg(&repo).output().unwrap().status.success());
+    let mut s=Scheduler::load(&root);
+    s.discover(vec![item.clone()],180);
+    s.discover(vec![item],240);
+    assert_eq!(s.pools[0].len(),1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore="Real isolated Codex owner, two conversations plus resume"]
+fn live_owner_resume(){
+    use std::time::Instant;
+    let root=std::env::temp_dir().join(format!("hcue-check-{}",unique_id()));
+    let repo=root.join("sample");
+    fs::create_dir_all(&repo).unwrap();
+    for args in [vec!["init","-q"],vec!["-c","user.name=H-Cue Trial","-c","user.email=trial@example.invalid","commit","--allow-empty","-qm","start"]] {
+        assert!(std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap().status.success());
+    }
+    let stop=AtomicBool::new(false);
+    let mut owner=sessions::Client::open(&repo,&stop,true).unwrap();
+    let mut observer=sessions::Client::open(&root,&stop,true).unwrap();
+    let repo=runner::validate(&repo,false).unwrap().0;
+    let model="gpt-6-luna";
+    let token=format!("HC{}",unique_id());
+    let mut pair=Vec::new();
+    for prompt in [format!("Test only. Remember {token}. When asked to continue (including in Chinese), return just the remembered code. No tools. Now reply OK only."),"Test only. No tools. Reply B only.".into()]{
+        let id=owner.call("thread/start",json!({"cwd":repo,"model":model,"sandbox":"read-only","approvalPolicy":"never"}),&stop).unwrap()["thread"]["id"].as_str().unwrap().to_owned();
+        let init=owner.call("turn/start",json!({"threadId":id,"input":[{"type":"text","text":prompt}],"effort":"low"}),&stop).unwrap();
+        let start=Instant::now();
+        loop {
+            assert!(start.elapsed()<Duration::from_secs(100));
+            thread::sleep(Duration::from_millis(500));
+            let head=observer.call("thread/turns/list",json!({"threadId":id,"limit":1,"itemsView":"notLoaded"}),&stop).unwrap();
+            if head["data"][0]["status"]=="completed"{
+                assert_eq!(head["data"][0]["id"],init["turn"]["id"]);
+                break
+            }
+        }
+        pair.push(sessions::list(&root,0,Some(&id),None,&stop).unwrap().remove(0));
+    }
+    assert_ne!(pair[0].id,pair[1].id);
+    let mut sched=Scheduler::load(&root);
+    // Use the real follow-on threshold on a partially used account.
+    let due=prewarm::now()+2;
+    sched.bind(0,&pair[0],&repo,due,None,model,"low").unwrap();
+    sched.pools[0][0].chain=true;
+    let started=Instant::now();
+    let mut last=String::new();
+    loop {
+        sched.tick(prewarm::now());
+        let t=&sched.pools[0][0];
+        if last!=t.label(){last=t.label().into();println!("{}: {}",prewarm::now(),last)}
+        if !t.pending()||t.status==Paused||started.elapsed()>Duration::from_secs(120){break}
+        thread::sleep(Duration::from_millis(200));
+    }
+    sched.shutdown();
+    let t=&sched.pools[0][0];
+    let history=trace::read(&root,&t.id).unwrap();
+    let events=trace::recent(&history)["events"].as_array().unwrap();
+    println!("events={events:?}");
+    assert_eq!(t.status,Done);
+    assert!(events.iter().any(|e|e[1]==super::owner::OBSERVING));
+    for (i,s) in pair.iter().enumerate(){
+        let head=observer.call("thread/turns/list",json!({"threadId":s.id,"limit":5,"itemsView":"notLoaded"}),&stop).unwrap();
+        let turns=head["data"].as_array().unwrap();
+        assert_eq!(turns.len(),2-i);
+        assert_eq!(turns[1-i]["id"],s.turn);
+        if i==0{
+            let items=observer.call("thread/items/list",json!({"threadId":s.id,"turnId":turns[0]["id"],"limit":10}),&stop).unwrap();
+            assert!(items["data"].as_array().unwrap().iter().any(|it|it["item"]["type"]=="agentMessage"&&it["item"]["text"].as_str().is_some_and(|v|v.trim()==token)));
+        }
+    }
+    println!("real app-server owner held; A turns 1->2 token_match=true; newer B turns 1->1; duplicate=0; chain quota; no lock takeover");
+}
+
+#[test]
+fn discovery_skips_long_form_worktree_and_does_not_queue_or_wake(){
+    let root=std::env::temp_dir().join(unique_id());
+    fs::create_dir_all(&root).unwrap();
+    let mut s=Scheduler::load(&root);
+    s.auto(true,100).unwrap();
+    let cwd=std::env::temp_dir().canonicalize().unwrap().join("hcue-wt").join("inactive");
+    let item=Session{id:"00000000-0000-0000-0000-000000000001".into(),turn:"00000000-0000-0000-0000-000000000002".into(),cwd,at:111,state:sessions::LIMITED,..Default::default()};
+    assert!(!s.discover(vec![item],120));
+    assert!(s.discovery_error.is_none()&&s.pools[0].is_empty()&&!s.active());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn diagnostics_list_prompts_returns_bank_and_usage_readonly() {
+    let root = std::env::temp_dir().join(format!("hcue-prompts-diag-{}", unique_id()));
+    fs::create_dir_all(&root).unwrap();
+    let md = "## 需求\n### [p01] 对齐目标\n<!-- prompt -->\n先对齐目标。\n<!-- /prompt -->\n## 优化\n### [p06] 性能优化\n<!-- prompt -->\n提速。\n<!-- /prompt -->\n";
+    fs::write(root.join("PROMPTS.md"), md).unwrap();
+
+    let now = prewarm::now();
+    crate::usage::record(&root, "p01", false, now.saturating_sub(2 * 86_400)).unwrap();
+    crate::usage::record(&root, "p01", true, now).unwrap();
+    crate::usage::record(&root, "legacy_removed", false, now).unwrap();
+    let before = fs::read_to_string(root.join(crate::usage::FILE_NAME)).unwrap();
+
+    let full = diagnostics::query(&root, "list_prompts", &json!({})).unwrap();
+    let res = &full["result"];
+    assert_eq!(res["usage_available"], true);
+    assert_eq!(res["prompts"].as_array().unwrap().len(), 2);
+    assert_eq!(res["prompts"][0]["id"], "p01");
+    assert_eq!(res["prompts"][0]["stage_name"], "需求");
+    assert_eq!(res["prompts"][0]["body"], "先对齐目标。");
+    assert_eq!(res["prompts"][0]["usage"]["total"], 2);
+    assert_eq!(res["prompts"][0]["usage"]["composed"], 1);
+    assert_eq!(res["prompts"][0]["usage"]["uses_7d"], 2);
+    assert_eq!(res["prompts"][1]["usage"]["total"], 0);
+    assert_eq!(res["retired_usage"].as_array().unwrap().len(), 1);
+    assert_eq!(res["retired_usage"][0]["id"], "legacy_removed");
+
+    let filtered = diagnostics::query(&root, "list_prompts", &json!({"stage": 1, "include_body": false})).unwrap();
+    assert_eq!(filtered["result"]["prompts"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["result"]["prompts"][0]["id"], "p06");
+    assert!(filtered["result"]["prompts"][0].get("body").is_none());
+
+    assert!(diagnostics::query(&root, "list_prompts", &json!({"stage": 3})).is_err());
+    assert!(diagnostics::query(&root, "list_prompts", &json!({"include_body": "yes"})).is_err());
+    assert_eq!(fs::read_to_string(root.join(crate::usage::FILE_NAME)).unwrap(), before);
+
+    // 损坏统计文件时优雅降级返回词库，不修改坏文件
+    fs::write(root.join(crate::usage::FILE_NAME), "{corrupt").unwrap();
+    let degraded = diagnostics::query(&root, "list_prompts", &json!({})).unwrap();
+    assert_eq!(degraded["result"]["usage_available"], false);
+    assert_eq!(degraded["result"]["prompts"].as_array().unwrap().len(), 2);
+    assert_eq!(fs::read_to_string(root.join(crate::usage::FILE_NAME)).unwrap(), "{corrupt");
+
+    let _ = fs::remove_dir_all(root);
 }
